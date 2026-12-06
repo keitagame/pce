@@ -392,6 +392,51 @@
         font: inherit;
         font-size: 11px;
       }
+      #dbg {
+        display: none;
+        position: fixed;
+        top: 0;
+        right: 0;
+        z-index: 40;
+        width: min(100%, 380px);
+        max-height: 100%;
+        overflow: auto;
+        padding: calc(6px + env(safe-area-inset-top, 0px)) 8px 8px;
+        background: rgba(0, 0, 0, 0.85);
+        color: #9f9;
+        font: 11px/1.35 ui-monospace, Menlo, Consolas, monospace;
+        -webkit-user-select: text;
+        user-select: text;
+        touch-action: pan-y;
+      }
+      #dbg.on {
+        display: block;
+      }
+      #dbg pre {
+        margin: 4px 0;
+        white-space: pre-wrap;
+      }
+      #dbg button,
+      #dbg input[type="text"] {
+        font: inherit;
+        padding: 2px 6px;
+        border-radius: 4px;
+        color: #fff;
+        background: #333;
+        border: 1px solid #666;
+      }
+      #dbg input[type="text"] {
+        width: 5em;
+      }
+      #dbg label {
+        margin-right: 8px;
+        white-space: nowrap;
+      }
+      #dbg h4 {
+        margin: 8px 0 2px;
+        color: #ff9;
+        font-size: 11px;
+      }
       @media (prefers-reduced-motion: reduce) {
         #rwTrack,
         #rwTrack .th {
@@ -409,6 +454,7 @@
       </div>
     </main>
     <div id="toast" role="status"></div>
+    <div id="dbg" aria-hidden="true"></div>
     <div id="rw" aria-hidden="true">
       <div id="rwView">
         <div id="rwTime"></div>
@@ -499,6 +545,9 @@
         // ===== メモリバス =====
         const bus = {
           rom: new Uint8Array(0x2000),
+          bm: new Uint8Array(128),
+          sf2: false,
+          blk: 1,
           ram: new Uint8Array(0x2000),
           mpr: new Uint8Array(8),
           n: 0,
@@ -516,27 +565,35 @@
             this.rom = d;
             this.sel = 0;
             this.n = 0;
+            this.sf2 = d.length > 0x100000;
+            this.blk = Math.max(1, ((d.length - 0x80000) / 0x80000) | 0);
+            this.mkmap();
+          },
+          // ROMサイズ別のバンク割り当て (実機の HuCard と同じミラー配置)
+          mkmap() {
+            const n = Math.max(1, Math.ceil(this.rom.length / 0x2000)),
+              m = new Uint8Array(128);
+            for (let x = 0; x < 128; x++) {
+              if (n === 0x30) m[x] = x < 64 ? x & 0x1f : (x & 0x0f) + 0x20;
+              else if (n === 0x40) m[x] = x < 64 ? x : (x & 0x1f) + 0x20;
+              else if (n === 0x60) m[x] = x < 64 ? x : (x & 0x1f) + 0x40;
+              else m[x] = x % n;
+            }
+            this.bm = m;
           },
           map(b) {
-            const n = this.rom.length >> 13 || 1;
-            if (n !== this.n) {
-              this.n = n;
-              this.p = 1 << (32 - Math.clz32(n - 1));
-            }
-            b &= this.p - 1;
-            if (b >= n) b -= this.p - n;
-            return b % n;
+            return this.bm[b & 0x7f];
           },
           read(a) {
             const b = this.mpr[a >> 13],
               o = a & 0x1fff;
             if (b < 0x80) {
-              if (b >= 0x40 && this.rom.length === 0x280000)
-                return this.rom[0x80000 + this.sel * 0x80000 + ((b - 0x40) << 13) + o];
-              return this.rom[this.map(b) * 0x2000 + o];
+              const v = this.sf2 && b >= 0x40 ? this.rom[b * 0x2000 + (this.sel % this.blk) * 0x80000 + o] : this.rom[this.bm[b] * 0x2000 + o];
+              return v === undefined ? 0xff : v;
             }
             if (b >= 0xf8 && b <= 0xfb) return this.ram[o];
             if (b === 0xff) return io.read(o);
+            dbg.unh("R", b, o);
             return 0xff;
           },
           write(a, v) {
@@ -544,7 +601,8 @@
               o = a & 0x1fff;
             if (b >= 0xf8 && b <= 0xfb) this.ram[o] = v & 0xff;
             else if (b === 0xff) io.write(o, v & 0xff);
-            else if (b === 0 && o >= 0x1ff0 && o <= 0x1ff3) this.sel = o & 3;
+            else if (this.sf2 && b === 0 && (o & 0x1ff0) === 0x1ff0) this.sel = o & 15;
+            else dbg.unh("W", b, o, v);
           },
         };
 
@@ -668,7 +726,7 @@
               cr = r[5],
               vpr = r[0xc],
               tot = this.total(),
-              start = (vpr & 0x1f) + 1 + ((vpr >> 8) + 1),
+              start = (vpr & 0x1f) + 1 + ((vpr >> 8) + 2),
               h = (r[0xd] & 0x1ff) + 1,
               ln = this.line,
               vbl = Math.min(start + h, tot - 1);
@@ -678,6 +736,8 @@
               if (y < 240) this.renderLine(y, cr);
               this.yc = (this.yc + 1) & 0x1ff;
               if (y === (r[6] & 0x3ff) - 64) this.status |= 4;
+            } else if (y >= h && y < 240) {
+              fb.fill(lut[vce.pal[0x100]], y * 512, y * 512 + 512);
             }
             if (ln === vbl) {
               this.status |= 0x20;
@@ -692,8 +752,12 @@
           renderLine(y, cr) {
             const hdw = this.regs[0xb] & 0x7f;
             this.W = Math.min(512, (hdw ? hdw + 1 : 32) * 8);
-            this.renderBG(y, cr);
-            if (cr & 0x40) this.renderSprites(y);
+            if (dbg.bg) this.renderBG(y, cr);
+            else {
+              fb.fill(0xff000000, y * 512, y * 512 + this.W);
+              bgop.fill(0);
+            }
+            if (cr & 0x40 && dbg.spr) this.renderSprites(y);
           },
           renderBG(y, cr) {
             const r = this.regs,
@@ -913,6 +977,7 @@
               return;
             }
             const amp = (v) => (v ? Math.pow(2, -(31 - v) / 4) : 0),
+              lv = (n) => (n ? Math.pow(2, -(15 - n) / 2) : 0),
               lfo = (this.lfoC & 3) !== 0;
             for (let i = 0; i < L.length; i++) {
               let l = 0,
@@ -923,7 +988,7 @@
               }
               for (let k = 0; k < 6; k++) {
                 const c = this.ch[k];
-                if (!(c.ctrl & 0x80)) continue;
+                if (!(c.ctrl & 0x80) || (dbg.mute >> k) & 1) continue;
                 if (lfo && k === 1) continue;
                 let s;
                 if (c.ctrl & 0x40) s = (c.dda - 16) / 16;
@@ -945,8 +1010,8 @@
                   s = (c.wave[c.phase | 0] - 16) / 16;
                 }
                 const a = s * amp(c.ctrl & 31);
-                l += (((a * (c.bal >> 4)) / 15) * (this.main >> 4)) / 15;
-                r += (((a * (c.bal & 15)) / 15) * (this.main & 15)) / 15;
+                l += a * lv(c.bal >> 4) * lv(this.main >> 4);
+                r += a * lv(c.bal & 15) * lv(this.main & 15);
               }
               L[i] = l * 0.2;
               R[i] = r * 0.2;
@@ -1065,9 +1130,9 @@
           },
           pending() {
             const l = this.lines() & ~this.mask & 7;
-            if (l & 1) return 0xfff6;
-            if (l & 2) return 0xfff8;
             if (l & 4) return 0xfffa;
+            if (l & 2) return 0xfff8;
+            if (l & 1) return 0xfff6;
             return 0;
           },
           read(o) {
@@ -1093,6 +1158,7 @@
             else if (r === 3) timer.write(o, v);
             else if (r === 4) pad.write(v);
             else if (r === 5) intc.write(o, v);
+            else dbg.unh("W", 0xff, o, v);
           },
           read(o) {
             const r = o >> 10;
@@ -1101,6 +1167,7 @@
             if (r === 3) return timer.read(o);
             if (r === 4) return pad.read();
             if (r === 5) return intc.read(o);
+            dbg.unh("R", 0xff, o);
             return 0xff;
           },
         };
@@ -1335,16 +1402,18 @@
             return this.nz(v - 1);
           },
           interrupt(v) {
+            dbg.ic[v] = (dbg.ic[v] || 0) + 1;
             this.push(this.pc >> 8);
             this.push(this.pc & 0xff);
             this.push(this.getP() & ~0x10);
             this.I = 1;
             this.D = 0;
+            this.T = 0;
             this.pc = this.rd16(v);
-            this.cycles += 8;
+            this.cycles += 8 * (this.slow ? 4 : 1);
           },
           step() {
-            if (!this.I) {
+            if (!this.I && !this.T) {
               const v = intc.pending();
               if (v) {
                 this.interrupt(v);
@@ -1813,8 +1882,18 @@
           const tl = vdc.total();
           for (let i = 0; i < tl && !cpu.halted; i++) {
             vdc.nextLine += 455;
-            while (cpu.cycles < vdc.nextLine && !cpu.halted) cpu.step();
+            while (cpu.cycles < vdc.nextLine && !cpu.halted) {
+              if (dbg.bp.size && dbg.bp.has(cpu.pc)) {
+                if (dbg.skip) dbg.skip = 0;
+                else {
+                  dbg.hit();
+                  return;
+                }
+              }
+              cpu.step();
+            }
             vdc.scanline();
+            if (dbg.on) dbg.sample();
             timer.tick(455);
           }
           const W = vdc.W;
@@ -1825,6 +1904,10 @@
         function tick(t) {
           requestAnimationFrame(tick);
           padRewind(t);
+          if (dbg.on && t - dbg.last > 100) {
+            dbg.last = t;
+            dbg.update();
+          }
           if (!running || paused || rewinding) {
             lastT = t;
             return;
@@ -1856,6 +1939,9 @@
 
         function boot() {
           clearSnaps();
+          dbg.un.clear();
+          dbg.hot.clear();
+          dbg.ic = {};
           bus.ram.fill(0);
           vdc.reset();
           vce.reset();
@@ -2196,6 +2282,9 @@
           } else if (e.code === "Digit1" && !e.repeat) saveState();
           else if (e.code === "Digit2" && !e.repeat) loadState();
           else if (e.repeat) return;
+          else if (e.code === "Backquote") dbg.toggle();
+          else if (dbg.on && e.code === "KeyN") dbg.stepInst();
+          else if (dbg.on && e.code === "KeyM") dbg.stepFrame();
           else if (e.code === "KeyE") openRewind();
           else if (e.code === "KeyP") togglePause();
           else if (e.code === "KeyO") $("file").click();
@@ -2319,6 +2408,191 @@
           },
           true
         );
+
+
+        // ===== デバッグモード (` キーで開閉 / N: 1命令 / M: 1フレーム) =====
+        const dbg = {
+          on: false,
+          bg: 1,
+          spr: 1,
+          mute: 0,
+          bp: new Set(),
+          skip: 0,
+          last: 0,
+          un: new Map(),
+          hot: new Map(),
+          ic: {},
+          sample() {
+            const k = cpu.pc;
+            this.hot.set(k, (this.hot.get(k) || 0) + 1);
+          },
+          unh(k, b, o, v) {
+            const key = k + " " + this.hex(b, 2) + ":" + this.hex(o, 4),
+              e = this.un.get(key);
+            if (e) {
+              e.n++;
+              e.v = v;
+            } else if (this.un.size < 300) this.un.set(key, { n: 1, v });
+          },
+          memAddr: 0x2000,
+          el: $("dbg"),
+          hex(v, n) {
+            return (v >>> 0).toString(16).toUpperCase().padStart(n, "0");
+          },
+          rd(a) {
+            a &= 0xffff;
+            const b = bus.mpr[a >> 13];
+            if (b === 0xff || (b >= 0x80 && !(b >= 0xf8 && b <= 0xfb))) return -1;
+            return bus.read(a);
+          },
+          b2(a) {
+            const v = this.rd(a);
+            return v < 0 ? "--" : this.hex(v, 2);
+          },
+          init() {
+            this.el.innerHTML =
+              '<div><button data-a="pause">停止/再開</button> <button data-a="inst">1命令(N)</button> ' +
+              '<button data-a="frame">1フレーム(M)</button> <button data-a="hotclr">統計クリア</button> <button data-a="close">閉じる</button></div>' +
+              '<pre id="dbgInfo"></pre>' +
+              "<h4>ブレークポイント(PC)</h4>" +
+              '<div><input type="text" id="dbgBp" placeholder="E000" maxlength="4"> <button data-a="bpadd">追加</button> ' +
+              '<button data-a="bpclr">全削除</button></div><pre id="dbgBpl"></pre>' +
+              "<h4>レイヤ / PSG ミュート</h4>" +
+              '<div><label><input type="checkbox" id="dbgBg" checked> BG</label><label><input type="checkbox" id="dbgSpr" checked> SPR</label></div><div id="dbgMute"></div>' +
+              "<h4>メモリ (論理アドレス)</h4>" +
+              '<div><input type="text" id="dbgMa" value="2000" maxlength="4"> <button data-a="memgo">表示</button></div><pre id="dbgMem"></pre>' +
+              "<h4>パレット</h4>" +
+              '<canvas id="dbgPal" width="256" height="128" style="width:100%;image-rendering:pixelated"></canvas>';
+            const mu = this.el.querySelector("#dbgMute");
+            for (let k = 0; k < 6; k++) {
+              const l = document.createElement("label");
+              l.innerHTML = '<input type="checkbox" data-m="' + k + '" checked> ' + (k + 1);
+              mu.appendChild(l);
+            }
+            this.el.addEventListener("click", (e) => {
+              const a = e.target.dataset && e.target.dataset.a;
+              if (!a) return;
+              if (a === "pause") togglePause();
+              else if (a === "inst") this.stepInst();
+              else if (a === "frame") this.stepFrame();
+              else if (a === "hotclr") {
+                this.hot.clear();
+                this.ic = {};
+                this.un.clear();
+                this.update();
+              } else if (a === "close") this.toggle();
+              else if (a === "bpadd") {
+                const v = parseInt(this.el.querySelector("#dbgBp").value, 16);
+                if (!isNaN(v)) this.bp.add(v & 0xffff);
+                this.update();
+              } else if (a === "bpclr") {
+                this.bp.clear();
+                this.update();
+              } else if (a === "memgo") {
+                const v = parseInt(this.el.querySelector("#dbgMa").value, 16);
+                if (!isNaN(v)) this.memAddr = v & 0xfff0;
+                this.update();
+              }
+            });
+            this.el.addEventListener("change", (e) => {
+              const t = e.target;
+              if (t.id === "dbgBg") this.bg = t.checked ? 1 : 0;
+              else if (t.id === "dbgSpr") this.spr = t.checked ? 1 : 0;
+              else if (t.dataset.m !== undefined) {
+                const k = +t.dataset.m;
+                this.mute = t.checked ? this.mute & ~(1 << k) : this.mute | (1 << k);
+              }
+            });
+          },
+          toggle() {
+            this.on = !this.on;
+            this.el.classList.toggle("on", this.on);
+            this.el.setAttribute("aria-hidden", this.on ? "false" : "true");
+            if (this.on) this.update();
+          },
+          hit() {
+            paused = true;
+            this.skip = 1;
+            toast("ブレーク: PC=" + this.hex(cpu.pc, 4));
+            this.update();
+          },
+          stepInst() {
+            if (!running) return;
+            paused = true;
+            this.skip = 0;
+            cpu.step();
+            this.update();
+          },
+          stepFrame() {
+            if (!running) return;
+            paused = true;
+            runFrame();
+            this.update();
+          },
+          update() {
+            const $d = (id) => this.el.querySelector(id),
+              h = (v, n) => this.hex(v, n);
+            const r = vdc.regs;
+            let t = "";
+            t += "PC:" + h(cpu.pc, 4) + "  A:" + h(cpu.a, 2) + " X:" + h(cpu.x, 2) + " Y:" + h(cpu.y, 2) + " SP:" + h(cpu.sp, 2) + "\n";
+            t += "P: " + [["N", cpu.N], ["V", cpu.V], ["T", cpu.T], ["B", cpu.B], ["D", cpu.D], ["I", cpu.I], ["Z", cpu.Z], ["C", cpu.C]].map(([n, v]) => (v ? n : "-")).join("") + "  " + (cpu.slow ? "低速" : "高速") + "  cyc:" + cpu.cycles + "\n";
+            t += "@PC:";
+            for (let i = 0; i < 8; i++) t += " " + this.b2(cpu.pc + i);
+            t += "\nMPR:";
+            for (let i = 0; i < 8; i++) t += " " + h(bus.mpr[i], 2);
+            t += "\n\nVDC line:" + vdc.line + " st:" + h(vdc.status, 2) + " ar:" + h(vdc.ar, 2) + " W:" + vdc.W + "\n";
+            const nm = ["MAWR", "MARR", "VRR", "", "", "CR", "RCR", "BXR", "BYR", "MWR", "HSR", "HDR", "VPR", "VDW", "VCR", "DCR", "SOUR", "DESR", "LENR", "SATB"];
+            const rows = [];
+            for (let i = 0; i < 20; i++) if (nm[i] && i !== 2) rows.push(nm[i] + ":" + h(r[i], 4));
+            for (let i = 0; i < rows.length; i += 4) t += rows.slice(i, i + 4).join(" ") + "\n";
+            t += "IRQ1:" + (vdc.irq() ? "ON" : "off") + " mask:" + h(intc.mask, 2) + " lines:" + h(intc.lines(), 2) + "\n";
+            t += "VCE cr:" + h(vce.cr, 2) + " cta:" + h(vce.cta, 3) + "\n";
+            t += "TIMER en:" + timer.en + " rld:" + h(timer.reload, 2) + " cnt:" + h(timer.cnt, 2) + " irq:" + timer.irq + "\n";
+            t += "PSG main:" + h(psg.main, 2) + " sel:" + psg.sel + " lfo:" + h(psg.lfoF, 2) + "/" + h(psg.lfoC, 2) + "\n";
+            psg.ch.forEach((c, i) => {
+              t += " ch" + (i + 1) + " f:" + h(c.freq, 3) + " c:" + h(c.ctrl, 2) + " b:" + h(c.bal, 2) + (c.ne ? " N:" + h(c.nf, 2) : "") + "\n";
+            });
+            let nv = 0,
+              np = 0,
+              ns = 0,
+              nb = 0;
+            for (let i = 0; i < 0x8000; i++) if (vdc.vram[i]) nv++;
+            for (let i = 0; i < 512; i++) if (vce.pal[i]) np++;
+            for (let i = 0; i < 256; i++) if (vdc.satb[i]) ns++;
+            for (let i = 0; i < 0x2000; i++) if (bus.ram[i]) nb++;
+            t += "\nROM:" + (bus.rom.length >> 10) + "KB(" + (bus.rom.length >> 13) + "バンク) 先頭:" + h(bus.rom[0], 2) + " " + h(bus.rom[1], 2) + " 末尾:" + h(bus.rom[bus.rom.length - 2], 2) + " " + h(bus.rom[bus.rom.length - 1], 2) + "\n";
+            t += "非ゼロ: VRAM " + nv + "/32768  パレット " + np + "/512  SATB " + ns + "/256  RAM " + nb + "/8192\n";
+            t += "\n割り込み受付 IRQ2:" + (this.ic[0xfff6] || 0) + " IRQ1(VDC):" + (this.ic[0xfff8] || 0) + " TIMER:" + (this.ic[0xfffa] || 0) + "\n";
+            t += "実行アドレス上位 (ライン毎サンプル)\n";
+            [...this.hot].sort((a, b) => b[1] - a[1]).slice(0, 6).forEach(([pc, n]) => {
+              t += " " + h(pc, 4) + " ×" + n + " :";
+              for (let i = 0; i < 8; i++) t += " " + this.b2(pc + i);
+              t += "\n";
+            });
+            t += "\n未実装/未割当アクセス (R/W bank:offset ×回数 最後の値)\n";
+            const un = [...this.un].sort((a, b) => b[1].n - a[1].n).slice(0, 14);
+            t += un.length ? un.map(([k, e]) => " " + k + " ×" + e.n + (e.v !== undefined ? " =" + h(e.v, 2) : "")).join("\n") : " (なし)";
+            $d("#dbgInfo").textContent = t;
+            $d("#dbgBpl").textContent = this.bp.size ? [...this.bp].map((v) => h(v, 4)).join(" ") : "(なし)";
+            let m = "";
+            for (let y = 0; y < 8; y++) {
+              const a = (this.memAddr + y * 16) & 0xffff;
+              m += h(a, 4) + ":";
+              for (let x = 0; x < 16; x++) m += " " + this.b2(a + x);
+              m += "\n";
+            }
+            $d("#dbgMem").textContent = m;
+            const cv = $d("#dbgPal"),
+              g = cv.getContext("2d");
+            for (let i = 0; i < 512; i++) {
+              const c = vce.pal[i];
+              g.fillStyle = "rgb(" + (((c >> 3) & 7) * 255) / 7 + "," + (((c >> 6) & 7) * 255) / 7 + "," + ((c & 7) * 255) / 7 + ")";
+              g.fillRect((i & 31) * 8, (i >> 5) * 8, 8, 8);
+            }
+          },
+        };
+        dbg.init();
+        if (/[?&]debug\b/.test(location.search)) dbg.toggle();
 
         status("ROMを読み込んでください");
         requestAnimationFrame(tick);
