@@ -548,7 +548,8 @@
           bm: new Uint8Array(128),
           sf2: false,
           blk: 1,
-          ram: new Uint8Array(0x2000),
+          ram: new Uint8Array(0x8000), // PCE は先頭8KBをミラー / SuperGrafx は32KB
+          sgx: false,
           mpr: new Uint8Array(8),
           n: 0,
           p: 1,
@@ -567,6 +568,7 @@
             if (d.length >= 0x2000 && d[0x1fff] < 0xe0 && rev(d[0x1fff]) >= 0xe0) d = d.map(rev);
             this.rom = d;
             this.cdm = false;
+            this.sgx = false;
             this.sel = 0;
             this.n = 0;
             this.sf2 = d.length > 0x100000;
@@ -600,7 +602,7 @@
               const v = this.sf2 && b >= 0x40 ? this.rom[b * 0x2000 + (this.sel % this.blk) * 0x80000 + o] : this.rom[this.bm[b] * 0x2000 + o];
               return v === undefined ? 0xff : v;
             }
-            if (b >= 0xf8 && b <= 0xfb) return this.ram[o];
+            if (b >= 0xf8 && b <= 0xfb) return this.ram[this.sgx ? (b - 0xf8) * 0x2000 + o : o];
             if (b === 0xff) return io.read(o);
             dbg.unh("R", b, o);
             return 0xff;
@@ -615,7 +617,7 @@
                 cd.bram[o & 0x7ff] = v & 0xff;
                 cd.bramDirty = 1;
               }
-            } else if (b >= 0xf8 && b <= 0xfb) this.ram[o] = v & 0xff;
+            } else if (b >= 0xf8 && b <= 0xfb) this.ram[this.sgx ? (b - 0xf8) * 0x2000 + o : o] = v & 0xff;
             else if (b === 0xff) io.write(o, v & 0xff);
             else if (this.sf2 && b === 0 && (o & 0x1ff0) === 0x1ff0) this.sel = o & 15;
             else dbg.unh("W", b, o, v);
@@ -632,7 +634,7 @@
         const simg = sctx.createImageData(512, 240),
           fb = new Uint32Array(simg.data.buffer);
 
-        const vdc = {
+        const mkVdc = (fbuf) => ({
           regs: new Uint16Array(32),
           vram: new Uint16Array(0x8000),
           satb: new Uint16Array(256),
@@ -643,6 +645,13 @@
           yc: 0,
           nextLine: 0,
           W: 256,
+          fb: fbuf,
+          bgop: new Uint8Array(512),
+          taken: new Uint8Array(512),
+          own: new Uint8Array(512),
+          pix: new Uint16Array(512), // 行ごとのパレット番号 (VPC 合成用)
+          typ: new Uint8Array(512), // 0=背景色 1=BG 2=スプライト
+          ly: -1, // この行で描画した y (描画なしなら -1)
           satbPending: 0,
           reset() {
             this.regs.fill(0);
@@ -748,12 +757,16 @@
               vbl = Math.min(start + h, tot - 1);
             if (ln === start) this.yc = r[8] & 0x1ff;
             const y = ln - start;
+            this.ly = -1;
             if (y >= 0 && y < h) {
-              if (y < 240) this.renderLine(y, cr);
+              if (y < 240) {
+                this.renderLine(y, cr);
+                this.ly = y;
+              }
               this.yc = (this.yc + 1) & 0x1ff;
               if (y === (r[6] & 0x3ff) - 64) this.status |= 4;
             } else if (y >= h && y < 240) {
-              fb.fill(lut[vce.pal[0x100]], y * 512, y * 512 + 512);
+              this.fb.fill(lut[vce.pal[0x100]], y * 512, y * 512 + 512);
             }
             if (ln === vbl) {
               this.status |= 0x20;
@@ -770,8 +783,10 @@
             this.W = Math.min(512, (hdw ? hdw + 1 : 32) * 8);
             if (dbg.bg) this.renderBG(y, cr);
             else {
-              fb.fill(0xff000000, y * 512, y * 512 + this.W);
-              bgop.fill(0);
+              this.fb.fill(0xff000000, y * 512, y * 512 + this.W);
+              this.bgop.fill(0);
+              this.typ.fill(0);
+              this.pix.fill(0);
             }
             if (cr & 0x40 && dbg.spr) this.renderSprites(y);
           },
@@ -781,8 +796,10 @@
               o = y * 512,
               W = this.W;
             if (!(cr & 0x80)) {
-              fb.fill(lut[pal[0]], o, o + W);
-              bgop.fill(0);
+              this.fb.fill(lut[pal[0]], o, o + W);
+              this.bgop.fill(0);
+              this.typ.fill(0);
+              this.pix.fill(0);
               return;
             }
             const mwr = r[9],
@@ -801,8 +818,11 @@
               const w0 = this.vram[b & 0x7fff],
                 w1 = this.vram[(b + 8) & 0x7fff];
               const p = ((w0 >> s) & 1) | (((w0 >> (s + 8)) & 1) << 1) | (((w1 >> s) & 1) << 2) | (((w1 >> (s + 8)) & 1) << 3);
-              fb[o + x] = lut[pal[p ? ((bat >> 12) << 4) | p : 0]];
-              bgop[x] = p ? 1 : 0;
+              const ci = p ? ((bat >> 12) << 4) | p : 0;
+              this.fb[o + x] = lut[pal[ci]];
+              this.pix[x] = ci;
+              this.typ[x] = p ? 1 : 0;
+              this.bgop[x] = p ? 1 : 0;
             }
           },
           renderSprites(y) {
@@ -811,7 +831,7 @@
               o = y * 512,
               W = this.W;
             let used = 0;
-            taken.fill(0);
+            this.taken.fill(0);
             for (let i = 0; i < 64; i++) {
               const a = i * 4,
                 sy = (s[a] & 0x3ff) - 64,
@@ -848,15 +868,118 @@
                   const b = xf ? px : 15 - px,
                     p = ((w0 >> b) & 1) | (((w1 >> b) & 1) << 1) | (((w2 >> b) & 1) << 2) | (((w3 >> b) & 1) << 3);
                   if (!p) continue;
-                  if (taken[x]) {
-                    if (own[x] === 1) this.status |= 1;
+                  if (this.taken[x]) {
+                    if (this.own[x] === 1) this.status |= 1;
                     continue;
                   }
-                  taken[x] = 1;
-                  own[x] = i + 1;
-                  if (prio || !bgop[x]) fb[o + x] = lut[pal[pp | p]];
+                  this.taken[x] = 1;
+                  this.own[x] = i + 1;
+                  if (prio || !this.bgop[x]) {
+                    this.fb[o + x] = lut[pal[pp | p]];
+                    this.pix[x] = pp | p;
+                    this.typ[x] = 2;
+                  }
                 }
               }
+            }
+          },
+        });
+
+        const vdc = mkVdc(fb),
+          vdc2 = mkVdc(new Uint32Array(512 * 240));
+
+        // ===== VPC (HuC6202): SuperGrafx の2つの VDC を窓ごとの優先度で合成 =====
+        const vpc = {
+          p1: 0x11,
+          p2: 0x11,
+          w1: 0,
+          w2: 0,
+          st: 0, // ST0/ST1/ST2 の宛先 (0=VDC1, 1=VDC2)
+          reset() {
+            this.p1 = this.p2 = 0x11;
+            this.w1 = this.w2 = 0;
+            this.st = 0;
+          },
+          write(o, v) {
+            switch (o & 7) {
+              case 0:
+                this.p1 = v;
+                break;
+              case 1:
+                this.p2 = v;
+                break;
+              case 2:
+                this.w1 = (this.w1 & 0x300) | v;
+                break;
+              case 3:
+                this.w1 = (this.w1 & 0xff) | ((v & 3) << 8);
+                break;
+              case 4:
+                this.w2 = (this.w2 & 0x300) | v;
+                break;
+              case 5:
+                this.w2 = (this.w2 & 0xff) | ((v & 3) << 8);
+                break;
+              case 6:
+                this.st = v & 1;
+                break;
+            }
+          },
+          read(o) {
+            switch (o & 7) {
+              case 0:
+                return this.p1;
+              case 1:
+                return this.p2;
+              case 2:
+                return this.w1 & 0xff;
+              case 3:
+                return this.w1 >> 8;
+              case 4:
+                return this.w2 & 0xff;
+              case 5:
+                return this.w2 >> 8;
+              case 6:
+                return this.st;
+            }
+            return 0;
+          },
+          // 1ラインぶんを合成して共通のフレームバッファへ書く
+          compose() {
+            const y = vdc.ly;
+            if (y < 0) return;
+            const W = vdc.W,
+              o = y * 512,
+              pal = vce.pal,
+              A = vdc,
+              B = vdc2,
+              bOk = B.ly >= 0,
+              bW = B.W,
+              w1 = Math.max(0, this.w1 - 64),
+              w2 = Math.max(0, this.w2 - 64),
+              pr = [this.p1 & 15, this.p1 >> 4, this.p2 & 15, this.p2 >> 4],
+              fb = vdc.fb;
+            for (let x = 0; x < W; x++) {
+              const nib = pr[(x < w1 ? 1 : 0) | (x < w2 ? 2 : 0)],
+                at = nib & 1 ? A.typ[x] : 0,
+                bt = nib & 2 && bOk && x < bW ? B.typ[x] : 0,
+                mode = (nib >> 2) & 3;
+              let ci = 0;
+              if (mode === 1) {
+                // SP1 > SP2 > BG1 > BG2
+                if (at === 2) ci = A.pix[x];
+                else if (bt === 2) ci = B.pix[x];
+                else if (at === 1) ci = A.pix[x];
+                else if (bt === 1) ci = B.pix[x];
+              } else if (mode === 2) {
+                // SP1 > SP2 > BG2 > BG1
+                if (at === 2) ci = A.pix[x];
+                else if (bt === 2) ci = B.pix[x];
+                else if (bt === 1) ci = B.pix[x];
+                else if (at === 1) ci = A.pix[x];
+              } else if (at) ci = A.pix[x]; // VDC1 全体 > VDC2 全体
+              else if (bt) ci = B.pix[x];
+              fb[o + x] = lut[pal[ci]];
             }
           },
         };
@@ -1156,7 +1279,7 @@
         const intc = {
           mask: 0,
           lines() {
-            return (vdc.irq() ? 2 : 0) | (timer.irq ? 4 : 0) | (cd.irq() ? 1 : 0);
+            return (vdc.irq() || (bus.sgx && vdc2.irq()) ? 2 : 0) | (timer.irq ? 4 : 0) | (cd.irq() ? 1 : 0);
           },
           pending() {
             const l = this.lines() & ~this.mask & 7;
@@ -2643,11 +2766,29 @@
           },
         };
 
+        // SuperGrafx: $0000-$0007 VDC1 / $0008-$000F VPC / $0010-$0017 VDC2
+        const sgxW = (o, v) => {
+          const k = o & 0x18;
+          if (k === 0) vdc.write(o, v);
+          else if (k === 8) vpc.write(o, v);
+          else if (k === 0x10) vdc2.write(o, v);
+        };
+        const sgxR = (o) => {
+          const k = o & 0x18;
+          if (k === 0) return vdc.read(o);
+          if (k === 8) return vpc.read(o);
+          if (k === 0x10) return vdc2.read(o);
+          return 0xff;
+        };
+
         // ===== I/Oページ ($FF) =====
         const io = {
           write(o, v) {
             const r = o >> 10;
-            if (r === 0) vdc.write(o, v);
+            if (r === 0) {
+              if (bus.sgx) sgxW(o, v);
+              else vdc.write(o, v);
+            }
             else if (r === 1) vce.write(o, v);
             else if (r === 2) psg.write(o, v);
             else if (r === 3) timer.write(o, v);
@@ -2658,7 +2799,7 @@
           },
           read(o) {
             const r = o >> 10;
-            if (r === 0) return vdc.read(o);
+            if (r === 0) return bus.sgx ? sgxR(o) : vdc.read(o);
             if (r === 1) return vce.read(o);
             if (r === 3) return timer.read(o);
             if (r === 4) return pad.read();
@@ -3197,7 +3338,7 @@
           });
           [0x03, 0x13, 0x23].forEach((o, i) =>
             def(o, () => {
-              vdc.write([0, 2, 3][i], cpu.f8());
+              (bus.sgx && vpc.st ? vdc2 : vdc).write([0, 2, 3][i], cpu.f8());
             })
           );
           def(0x43, () => {
@@ -3242,8 +3383,30 @@
         }
 
         // ===== ステート保存/復元 (巻き戻し・クイックセーブ用) =====
+        const grabVdc = (v) => ({
+          regs: v.regs.slice(),
+          vram: v.vram.slice(),
+          satb: v.satb.slice(),
+          ar: v.ar,
+          status: v.status,
+          rd: v.rd,
+          line: v.line,
+          yc: v.yc,
+          nextLine: v.nextLine,
+          W: v.W,
+          satbPending: v.satbPending,
+        });
+        const putVdc = (v, t) => {
+          v.regs.set(t.regs);
+          v.vram.set(t.vram);
+          v.satb.set(t.satb);
+          Object.assign(v, { ar: t.ar, status: t.status, rd: t.rd, line: t.line, yc: t.yc, nextLine: t.nextLine, W: t.W, satbPending: t.satbPending });
+        };
+
         function grabState() {
           return {
+            v2: bus.sgx ? grabVdc(vdc2) : null,
+            vpc: bus.sgx ? { p1: vpc.p1, p2: vpc.p2, w1: vpc.w1, w2: vpc.w2, st: vpc.st } : null,
             ram: bus.ram.slice(),
             cdx: bus.cdm ? { cram: bus.cram.slice(), sram: bus.sram.slice(), cd: cd.grab() } : null,
             mpr: bus.mpr.slice(),
@@ -3332,6 +3495,10 @@
             W: st.vdc.W,
             satbPending: st.vdc.satbPending,
           });
+          if (st.v2 && bus.sgx) {
+            putVdc(vdc2, st.v2);
+            Object.assign(vpc, st.vpc);
+          }
           vce.pal.set(st.vce.pal);
           vce.cr = st.vce.cr;
           vce.cta = st.vce.cta;
@@ -3396,6 +3563,10 @@
               cpu.step();
             }
             vdc.scanline();
+            if (bus.sgx) {
+              vdc2.scanline();
+              vpc.compose();
+            }
             if (dbg.on) dbg.sample();
             timer.tick(455);
             if (bus.cdm) cd.tick(455);
@@ -3448,6 +3619,8 @@
           dbg.ic = {};
           bus.ram.fill(0);
           vdc.reset();
+          vdc2.reset();
+          vpc.reset();
           vce.reset();
           intc.mask = 0;
           timer.en = timer.irq = timer.acc = 0;
@@ -3485,6 +3658,7 @@
             if (!/\.(pce|bin|sgx)$/i.test(name)) continue;
             const ds = lo + 30 + v.getUint16(lo + 26, true) + v.getUint16(lo + 28, true),
               data = u.subarray(ds, ds + csz);
+            unzip.lastName = name;
             if (meth === 0) return data.slice().buffer;
             if (meth === 8) return await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();
           }
@@ -3493,10 +3667,13 @@
 
         async function openRom(f) {
           if (rewinding) closeRewind(false);
-          let buf = await f.arrayBuffer();
+          let buf = await f.arrayBuffer(),
+            zipName = "";
           const u8 = new Uint8Array(buf);
           if (u8[0] === 0x50 && u8[1] === 0x4b) {
+            unzip.lastName = "";
             const z = await unzip(buf);
+            zipName = unzip.lastName || "";
             if (!z) {
               toast("ZIP内にROMが見つかりません");
               return;
@@ -3516,6 +3693,7 @@
           }
           psg.start();
           bus.load(buf);
+          bus.sgx = /\.sgx$/i.test(zipName || f.name);
           romName = f.name.replace(/\.[^.]+$/, "");
           boot();
           running = true;
