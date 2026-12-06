@@ -1,0 +1,2328 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <title>PC Engine エミュレータ</title>
+    <style>
+      @font-face {
+        font-family: "Renner";
+        src: url("Renner.ttf") format("truetype");
+        font-weight: normal;
+        font-style: normal;
+        font-display: swap;
+      }
+
+      :root {
+        --bg: #dcd8d2;
+        --panel: #eceae6;
+        --ink: #25222b;
+        --muted: #6c6874;
+        --line: #ffffff;
+        --accent: #ffffff;
+        --on-accent: #fff;
+        --screen: #000;
+        box-sizing: border-box;
+        font-family: "Renner", system-ui, -apple-system, sans-serif;
+        padding-top: env(safe-area-inset-top, 0px);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --bg: #1b1a20;
+          --panel: #25232c;
+          --ink: #ffffff;
+          --muted: #9a96a6;
+          --line: #3a3745;
+          --accent: #000000;
+          --on-accent: #ffffff;
+          color-scheme: dark;
+        }
+      }
+      :root[data-theme="dark"] {
+        --bg: #1b1a20;
+        --panel: #25232c;
+        --ink: #ebe8f2;
+        --muted: #9a96a6;
+        --line: #3a3745;
+        --accent: #fdfdfd;
+        --on-accent: #17142a;
+        color-scheme: dark;
+      }
+      html {
+        scroll-padding-top: env(safe-area-inset-top, 0px);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+        touch-action: none;
+        overscroll-behavior: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: #000;
+        color: var(--ink);
+      }
+      main {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+      }
+      #stage {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        container-type: size;
+        display: grid;
+        place-items: center;
+        background: var(--screen);
+      }
+      canvas {
+        display: block;
+        width: min(100cqw, 133.333cqh);
+        aspect-ratio: 4/3;
+        image-rendering: pixelated;
+        background: var(--screen);
+      }
+      #empty {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #stage.drag {
+        outline: 3px dashed var(--accent);
+        outline-offset: -8px;
+      }
+      b {
+        border: 1px solid rgb(96, 96, 96);
+      }
+      button,
+      select {
+        font: inherit;
+        color: var(--ink);
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 6px 12px;
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--accent);
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--on-accent);
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      #tp {
+        --u: clamp(56px, 17vmin, 88px);
+        --pad: max(16px, env(safe-area-inset-left));
+        --padr: max(16px, env(safe-area-inset-right));
+        position: fixed;
+        inset: 0;
+        display: none;
+        pointer-events: none;
+        z-index: 5;
+      }
+      #tp.on {
+        display: block;
+      }
+      #tp * {
+        pointer-events: auto;
+        touch-action: none;
+        user-select: none;
+        -webkit-user-select: none;
+        -webkit-touch-callout: none;
+      }
+      #tp b {
+        position: absolute;
+        display: grid;
+        place-items: center;
+        background: rgba(255, 255, 255, 0.18);
+        color: rgba(255, 255, 255, 0.85);
+        font-weight: 700;
+        font-size: calc(var(--u) * 0.36);
+      }
+      #tp b.p {
+        background: rgba(255, 255, 255, 0.45);
+      }
+      #tp .pad {
+        position: absolute;
+        width: calc(var(--u) * 3.2);
+        height: calc(var(--u) * 3.2);
+        bottom: calc(var(--u) * 0.4 + env(safe-area-inset-bottom));
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.06);
+      }
+      #dpad {
+        left: var(--pad);
+      }
+      #face {
+        right: var(--padr);
+      }
+      #tp .pad b {
+        width: var(--u);
+        height: var(--u);
+        border-radius: 50%;
+        pointer-events: none;
+      }
+      #tp .pad [data-b="UP"] {
+        left: calc(var(--u) * 1.1);
+        top: calc(var(--u) * 0.2);
+      }
+      #tp .pad [data-b="DOWN"] {
+        left: calc(var(--u) * 1.1);
+        top: calc(var(--u) * 2);
+      }
+      #tp .pad [data-b="LEFT"] {
+        left: calc(var(--u) * 0.2);
+        top: calc(var(--u) * 1.1);
+      }
+      #tp .pad [data-b="RIGHT"] {
+        left: calc(var(--u) * 2);
+        top: calc(var(--u) * 1.1);
+      }
+      /* PCエンジンの I / II ボタン配置（右上が I、左下が II） */
+      #tp .pad [data-b="II"] {
+        left: calc(var(--u) * 0.45);
+        top: calc(var(--u) * 1.35);
+      }
+      #tp .pad [data-b="I"] {
+        left: calc(var(--u) * 1.75);
+        top: calc(var(--u) * 0.85);
+      }
+      #dpad b::before {
+        content: "";
+        width: 0;
+        height: 0;
+        border-style: solid;
+        border-color: transparent;
+      }
+      #dpad [data-b="UP"]::before {
+        border-width: 0 calc(var(--u) * 0.17) calc(var(--u) * 0.26);
+        border-bottom-color: currentColor;
+      }
+      #dpad [data-b="DOWN"]::before {
+        border-width: calc(var(--u) * 0.26) calc(var(--u) * 0.17) 0;
+        border-top-color: currentColor;
+      }
+      #dpad [data-b="LEFT"]::before {
+        border-width: calc(var(--u) * 0.17) calc(var(--u) * 0.26) calc(var(--u) * 0.17) 0;
+        border-right-color: currentColor;
+      }
+      #dpad [data-b="RIGHT"]::before {
+        border-width: calc(var(--u) * 0.17) 0 calc(var(--u) * 0.17) calc(var(--u) * 0.26);
+        border-left-color: currentColor;
+      }
+      #ss {
+        position: absolute;
+        left: 50%;
+        transform: translateX(-50%);
+        bottom: calc(var(--u) * 0.5 + env(safe-area-inset-bottom));
+        display: flex;
+        gap: calc(var(--u) * 0.25);
+        pointer-events: none;
+      }
+      #ss b {
+        position: static;
+        width: calc(var(--u) * 1.3);
+        height: calc(var(--u) * 0.5);
+        border-radius: calc(var(--u) * 0.25);
+        font-size: calc(var(--u) * 0.24);
+      }
+      #toast {
+        position: fixed;
+        left: 50%;
+        bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+        transform: translateX(-50%);
+        background: var(--ink);
+        color: var(--bg);
+        padding: 8px 16px;
+        border-radius: 8px;
+        font-size: 0.88rem;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.2s;
+        z-index: 30;
+      }
+      #toast.on {
+        opacity: 1;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #toast {
+          transition: none;
+        }
+      }
+
+      /* ===== 巻き戻し画面 ===== */
+      #rwBtn {
+        position: absolute;
+        top: calc(10px + env(safe-area-inset-top, 0px));
+        right: max(12px, env(safe-area-inset-right));
+        width: 44px;
+        height: 44px;
+        padding: 0;
+        border: 0;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.18);
+        color: rgba(255, 255, 255, 0.85);
+        font-size: 18px;
+        line-height: 1;
+      }
+      #rw {
+        --tw: calc(100vw / 8.6);
+        position: fixed;
+        inset: 0;
+        z-index: 20;
+        display: none;
+        flex-direction: column;
+        color: #fff;
+        font-family: "Renner", system-ui, -apple-system, "Hiragino Sans", "Yu Gothic", sans-serif;
+        background: repeating-linear-gradient(45deg, #151515 0 2px, #1e1e1e 2px 4px);
+        touch-action: none;
+      }
+      #rw.on {
+        display: flex;
+      }
+      #rwView {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        container-type: size;
+        display: grid;
+        place-items: center;
+      }
+      #rwTime {
+        position: absolute;
+        top: calc(14px + env(safe-area-inset-top, 0px));
+        right: max(14px, env(safe-area-inset-right));
+        font-size: 14px;
+        z-index: 1;
+        opacity: 0.85;
+      }
+      #rwStrip {
+        position: relative;
+        height: calc(var(--tw) * 0.75 + 38px);
+        overflow: hidden;
+        background: rgba(0, 0, 0, 0.55);
+        cursor: grab;
+      }
+      #rwTrack {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        height: 100%;
+        width: max-content;
+        transition: transform 0.14s ease-out;
+      }
+      #rwTrack .th {
+        flex: 0 0 var(--tw);
+        transition: transform 0.14s ease-out;
+        filter: brightness(0.78);
+      }
+      #rwTrack .th.sel {
+        transform: scale(1.14);
+        filter: none;
+        z-index: 1;
+      }
+      #rwTrack canvas {
+        display: block;
+        width: 100%;
+        height: auto;
+        aspect-ratio: 4 / 3;
+        border: 3px solid transparent;
+        background: #000;
+        image-rendering: auto;
+      }
+      #rwTrack .th.sel canvas {
+        border-color: #3fd8ff;
+        box-shadow: 0 0 14px rgba(63, 216, 255, 0.7);
+      }
+      #rwBar {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 22px;
+        padding: 6px max(18px, env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom, 0px))
+          max(18px, env(safe-area-inset-left));
+        background: #000;
+        font-size: 13px;
+      }
+      #rwBar .hint {
+        margin-right: auto;
+        opacity: 0.8;
+      }
+      #rwBar button {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 8px;
+        border: 0;
+        background: transparent;
+        color: #fff;
+        font-size: 13px;
+      }
+      #rw kbd {
+        pointer-events: none;
+        display: inline-grid;
+        place-items: center;
+        min-width: 20px;
+        height: 20px;
+        padding: 0 4px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        font: inherit;
+        font-size: 11px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #rwTrack,
+        #rwTrack .th {
+          transition: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div id="status" hidden></div>
+      <div id="stage">
+        <canvas id="screen" width="256" height="240" aria-label="ゲーム画面"></canvas>
+        <div id="empty"><button class="primary" id="pick2">ROMを開く</button></div>
+      </div>
+    </main>
+    <div id="toast" role="status"></div>
+    <div id="rw" aria-hidden="true">
+      <div id="rwView">
+        <div id="rwTime"></div>
+        <canvas id="rwCv" width="256" height="240"></canvas>
+      </div>
+      <div id="rwStrip"><div id="rwTrack"></div></div>
+      <div id="rwBar">
+        <span class="hint"><kbd>←</kbd> <kbd>→</kbd> えらぶ</span>
+        <button id="rwCancel" type="button">もどる</button>
+        <button id="rwOk" type="button">決定</button>
+      </div>
+    </div>
+    <div id="tp" aria-hidden="true">
+      <div id="dpad" class="pad">
+        <b data-b="UP"></b><b data-b="DOWN"></b><b data-b="LEFT"></b><b data-b="RIGHT"></b>
+      </div>
+      <div id="face" class="pad">
+        <b data-b="II">II</b><b data-b="I">I</b>
+      </div>
+      <button id="rwBtn" type="button" aria-label="巻き戻し">&#9194;</button>
+      <div id="ss"><b data-b="SELECT">Select</b><b data-b="RUN">Run</b></div>
+    </div>
+    <input type="file" id="file" accept=".pce,.bin,.sgx,.zip" hidden />
+
+    <script>
+      (function () {
+        "use strict";
+        const $ = (id) => document.getElementById(id);
+        const stage = $("stage");
+        const scr = $("screen");
+        const sctx = scr.getContext("2d");
+
+        let romName = "";
+        let running = false;
+        let paused = false;
+        let autoPaused = false;
+        let lastT = 0;
+        let acc = 0;
+        let fpsN = 0;
+        let fpsT = 0;
+
+        // 巻き戻し用履歴
+        const SNAP_EVERY = 30;
+        const SNAP_MAX = 120;
+        let snaps = [];
+        let sinceSnap = 0;
+        let rewinding = false;
+        let rwList = [];
+        let rwSel = 0;
+        let rwSince = 0;
+        let rwPresent = null;
+        let padPrev = {};
+        let padDir = 0;
+        let padNext = 0;
+
+        const store = {
+          get(k) {
+            try {
+              return localStorage.getItem(k);
+            } catch (e) {
+              return null;
+            }
+          },
+          set(k, v) {
+            try {
+              localStorage.setItem(k, v);
+              return true;
+            } catch (e) {
+              return false;
+            }
+          },
+        };
+
+        let tt = 0;
+        function toast(t) {
+          const e = $("toast");
+          e.textContent = t;
+          e.className = "on";
+          clearTimeout(tt);
+          tt = setTimeout(() => {
+            e.className = "";
+          }, 2200);
+        }
+        function status(t) {
+          $("status").textContent = t;
+        }
+
+        // ===== メモリバス =====
+        const bus = {
+          rom: new Uint8Array(0x2000),
+          ram: new Uint8Array(0x2000),
+          mpr: new Uint8Array(8),
+          n: 0,
+          p: 1,
+          sel: 0,
+          load(buf) {
+            let d = new Uint8Array(buf);
+            if (d.length % 0x2000 === 512) d = d.subarray(512);
+            const rev = (v) => {
+              v = ((v & 0xf0) >> 4) | ((v & 0x0f) << 4);
+              v = ((v & 0xcc) >> 2) | ((v & 0x33) << 2);
+              return ((v & 0xaa) >> 1) | ((v & 0x55) << 1);
+            };
+            if (d.length >= 0x2000 && d[0x1fff] < 0xe0 && rev(d[0x1fff]) >= 0xe0) d = d.map(rev);
+            this.rom = d;
+            this.sel = 0;
+            this.n = 0;
+          },
+          map(b) {
+            const n = this.rom.length >> 13 || 1;
+            if (n !== this.n) {
+              this.n = n;
+              this.p = 1 << (32 - Math.clz32(n - 1));
+            }
+            b &= this.p - 1;
+            if (b >= n) b -= this.p - n;
+            return b % n;
+          },
+          read(a) {
+            const b = this.mpr[a >> 13],
+              o = a & 0x1fff;
+            if (b < 0x80) {
+              if (b >= 0x40 && this.rom.length === 0x280000)
+                return this.rom[0x80000 + this.sel * 0x80000 + ((b - 0x40) << 13) + o];
+              return this.rom[this.map(b) * 0x2000 + o];
+            }
+            if (b >= 0xf8 && b <= 0xfb) return this.ram[o];
+            if (b === 0xff) return io.read(o);
+            return 0xff;
+          },
+          write(a, v) {
+            const b = this.mpr[a >> 13],
+              o = a & 0x1fff;
+            if (b >= 0xf8 && b <= 0xfb) this.ram[o] = v & 0xff;
+            else if (b === 0xff) io.write(o, v & 0xff);
+            else if (b === 0 && o >= 0x1ff0 && o <= 0x1ff3) this.sel = o & 3;
+          },
+        };
+
+        // ===== VDC (HuC6270) =====
+        const bgop = new Uint8Array(512),
+          taken = new Uint8Array(512),
+          own = new Uint8Array(512);
+        const lut = new Uint32Array(512);
+        for (let c = 0; c < 512; c++)
+          lut[c] = (0xff000000 | (((c & 7) * 255) / 7 | 0) << 16 | ((((c >> 6) & 7) * 255) / 7 | 0) << 8 | ((((c >> 3) & 7) * 255) / 7 | 0)) >>> 0;
+        const simg = sctx.createImageData(512, 240),
+          fb = new Uint32Array(simg.data.buffer);
+
+        const vdc = {
+          regs: new Uint16Array(32),
+          vram: new Uint16Array(0x8000),
+          satb: new Uint16Array(256),
+          ar: 0,
+          status: 0,
+          rd: 0,
+          line: 0,
+          yc: 0,
+          nextLine: 0,
+          W: 256,
+          satbPending: 0,
+          reset() {
+            this.regs.fill(0);
+            this.vram.fill(0);
+            this.satb.fill(0);
+            this.ar = 0;
+            this.status = 0;
+            this.rd = 0;
+            this.timingReset();
+          },
+          timingReset() {
+            this.line = 0;
+            this.yc = 0;
+            this.nextLine = 0;
+            this.W = 256;
+            this.satbPending = 0;
+          },
+          inc() {
+            return [1, 0x20, 0x40, 0x80][(this.regs[5] >> 11) & 3];
+          },
+          write(p, v) {
+            p &= 3;
+            if (p === 0) {
+              this.ar = v & 0x1f;
+              return;
+            }
+            const r = this.regs,
+              a = this.ar;
+            if (p === 2) {
+              r[a] = (r[a] & 0xff00) | v;
+              return;
+            }
+            if (p !== 3) return;
+            r[a] = (r[a] & 0xff) | (v << 8);
+            switch (a) {
+              case 1:
+                this.rd = this.vram[r[1] & 0x7fff];
+                break;
+              case 2:
+                this.vram[r[0] & 0x7fff] = r[2];
+                r[0] = (r[0] + this.inc()) & 0xffff;
+                break;
+              case 8:
+                this.yc = r[8] & 0x1ff;
+                break;
+              case 0x12:
+                this.dma();
+                break;
+              case 0x13:
+                this.satbPending = 1;
+                break;
+            }
+          },
+          read(p) {
+            p &= 3;
+            if (p === 0) {
+              const s = this.status;
+              this.status = 0;
+              return s;
+            }
+            if (this.ar !== 2) return 0;
+            if (p === 2) return this.rd & 0xff;
+            if (p === 3) {
+              const v = this.rd >> 8;
+              this.regs[1] = (this.regs[1] + this.inc()) & 0xffff;
+              this.rd = this.vram[this.regs[1] & 0x7fff];
+              return v;
+            }
+            return 0;
+          },
+          dma() {
+            const r = this.regs,
+              dcr = r[0xf];
+            let s = r[0x10],
+              d = r[0x11];
+            const n = r[0x12] + 1;
+            for (let i = 0; i < n; i++) {
+              this.vram[d & 0x7fff] = this.vram[s & 0x7fff];
+              s = (s + (dcr & 4 ? -1 : 1)) & 0xffff;
+              d = (d + (dcr & 8 ? -1 : 1)) & 0xffff;
+            }
+            r[0x10] = s;
+            r[0x11] = d;
+            this.status |= 0x10;
+          },
+          total() {
+            return 262 + ((vce.cr >> 2) & 1);
+          },
+          irq() {
+            const s = this.status,
+              c = this.regs[5],
+              d = this.regs[0xf];
+            return (s & 1 && c & 1) || (s & 2 && c & 2) || (s & 4 && c & 4) || (s & 0x20 && c & 8) || (s & 8 && d & 1) || (s & 0x10 && d & 2);
+          },
+          scanline() {
+            const r = this.regs,
+              cr = r[5],
+              vpr = r[0xc],
+              tot = this.total(),
+              start = (vpr & 0x1f) + 1 + ((vpr >> 8) + 1),
+              h = (r[0xd] & 0x1ff) + 1,
+              ln = this.line,
+              vbl = Math.min(start + h, tot - 1);
+            if (ln === start) this.yc = r[8] & 0x1ff;
+            const y = ln - start;
+            if (y >= 0 && y < h) {
+              if (y < 240) this.renderLine(y, cr);
+              this.yc = (this.yc + 1) & 0x1ff;
+              if (y === (r[6] & 0x3ff) - 64) this.status |= 4;
+            }
+            if (ln === vbl) {
+              this.status |= 0x20;
+              if (this.satbPending || r[0xf] & 0x10) {
+                for (let i = 0; i < 256; i++) this.satb[i] = this.vram[(r[0x13] + i) & 0x7fff];
+                this.satbPending = 0;
+                this.status |= 8;
+              }
+            }
+            this.line = (ln + 1) % tot;
+          },
+          renderLine(y, cr) {
+            const hdw = this.regs[0xb] & 0x7f;
+            this.W = Math.min(512, (hdw ? hdw + 1 : 32) * 8);
+            this.renderBG(y, cr);
+            if (cr & 0x40) this.renderSprites(y);
+          },
+          renderBG(y, cr) {
+            const r = this.regs,
+              pal = vce.pal,
+              o = y * 512,
+              W = this.W;
+            if (!(cr & 0x80)) {
+              fb.fill(lut[pal[0]], o, o + W);
+              bgop.fill(0);
+              return;
+            }
+            const mwr = r[9],
+              tw = [32, 64, 128, 128][(mwr >> 4) & 3],
+              th = mwr & 0x40 ? 64 : 32;
+            const sy = this.yc & (th * 8 - 1),
+              row = (sy >> 3) * tw,
+              py = sy & 7,
+              sx = r[7] & 0x3ff,
+              wm = tw * 8 - 1;
+            for (let x = 0; x < W; x++) {
+              const vx = (sx + x) & wm,
+                bat = this.vram[row + (vx >> 3)],
+                b = ((bat & 0xfff) << 4) + py,
+                s = 7 - (vx & 7);
+              const w0 = this.vram[b & 0x7fff],
+                w1 = this.vram[(b + 8) & 0x7fff];
+              const p = ((w0 >> s) & 1) | (((w0 >> (s + 8)) & 1) << 1) | (((w1 >> s) & 1) << 2) | (((w1 >> (s + 8)) & 1) << 3);
+              fb[o + x] = lut[pal[p ? ((bat >> 12) << 4) | p : 0]];
+              bgop[x] = p ? 1 : 0;
+            }
+          },
+          renderSprites(y) {
+            const s = this.satb,
+              pal = vce.pal,
+              o = y * 512,
+              W = this.W;
+            let used = 0;
+            taken.fill(0);
+            for (let i = 0; i < 64; i++) {
+              const a = i * 4,
+                sy = (s[a] & 0x3ff) - 64,
+                sx = (s[a + 1] & 0x3ff) - 32,
+                pat = (s[a + 2] >> 1) & 0x3ff,
+                at = s[a + 3];
+              const cw = at & 0x100 ? 2 : 1,
+                ch = [1, 2, 4, 4][(at >> 12) & 3],
+                h = ch * 16;
+              if (y < sy || y >= sy + h) continue;
+              if (used + cw > 16) {
+                this.status |= 2;
+                break;
+              }
+              used += cw;
+              let row = y - sy;
+              if (at & 0x8000) row = h - 1 - row;
+              const cy = row >> 4,
+                r = row & 15,
+                base = pat & ~(cw - 1) & ~((ch - 1) << 1),
+                pp = ((at & 15) << 4) | 0x100,
+                prio = at & 0x80,
+                xf = at & 0x800;
+              for (let cx = 0; cx < cw; cx++) {
+                const c = xf ? cw - 1 - cx : cx,
+                  addr = ((base + c + cy * 2) * 64) & 0x7fff;
+                const w0 = this.vram[(addr + r) & 0x7fff],
+                  w1 = this.vram[(addr + 16 + r) & 0x7fff],
+                  w2 = this.vram[(addr + 32 + r) & 0x7fff],
+                  w3 = this.vram[(addr + 48 + r) & 0x7fff];
+                for (let px = 0; px < 16; px++) {
+                  const x = sx + cx * 16 + px;
+                  if (x < 0 || x >= W) continue;
+                  const b = xf ? px : 15 - px,
+                    p = ((w0 >> b) & 1) | (((w1 >> b) & 1) << 1) | (((w2 >> b) & 1) << 2) | (((w3 >> b) & 1) << 3);
+                  if (!p) continue;
+                  if (taken[x]) {
+                    if (own[x] === 1) this.status |= 1;
+                    continue;
+                  }
+                  taken[x] = 1;
+                  own[x] = i + 1;
+                  if (prio || !bgop[x]) fb[o + x] = lut[pal[pp | p]];
+                }
+              }
+            }
+          },
+        };
+
+        // ===== VCE (カラーパレット) =====
+        const vce = {
+          pal: new Uint16Array(512),
+          cr: 0,
+          cta: 0,
+          reset() {
+            this.pal.fill(0);
+            this.cr = 0;
+            this.cta = 0;
+          },
+          write(o, v) {
+            switch (o & 7) {
+              case 0:
+                this.cr = v;
+                break;
+              case 2:
+                this.cta = (this.cta & 0x100) | v;
+                break;
+              case 3:
+                this.cta = (this.cta & 0xff) | ((v & 1) << 8);
+                break;
+              case 4:
+                this.pal[this.cta] = (this.pal[this.cta] & 0x100) | v;
+                break;
+              case 5:
+                this.pal[this.cta] = (this.pal[this.cta] & 0xff) | ((v & 1) << 8);
+                this.cta = (this.cta + 1) & 0x1ff;
+                break;
+            }
+          },
+          read(o) {
+            switch (o & 7) {
+              case 4:
+                return this.pal[this.cta] & 0xff;
+              case 5: {
+                const v = (this.pal[this.cta] >> 8) | 0xfe;
+                this.cta = (this.cta + 1) & 0x1ff;
+                return v;
+              }
+            }
+            return 0xff;
+          },
+        };
+
+        // ===== PSG ($0800) =====
+        let vol = 0.7;
+        const psg = {
+          sel: 0,
+          main: 0,
+          ac: null,
+          gain: null,
+          lfoF: 0,
+          lfoC: 0,
+          ch: Array.from({ length: 6 }, () => ({
+            freq: 0,
+            ctrl: 0,
+            bal: 0,
+            wave: new Uint8Array(32).fill(16),
+            widx: 0,
+            dda: 16,
+            phase: 0,
+            ne: 0,
+            nf: 0,
+            np: 0,
+            lfsr: 0x4000,
+          })),
+          reset() {
+            this.sel = 0;
+            this.main = 0;
+            this.lfoF = this.lfoC = 0;
+            this.ch.forEach((c) => {
+              c.freq = c.ctrl = c.bal = c.widx = c.phase = c.ne = c.nf = 0;
+              c.dda = 16;
+              c.wave.fill(16);
+              c.lfsr = 0x4000;
+            });
+          },
+          write(o, v) {
+            const c = this.ch[this.sel];
+            switch (o & 15) {
+              case 0:
+                this.sel = v & 7;
+                break;
+              case 1:
+                this.main = v;
+                break;
+              case 2:
+                if (c) c.freq = (c.freq & 0xf00) | v;
+                break;
+              case 3:
+                if (c) c.freq = (c.freq & 0xff) | ((v & 15) << 8);
+                break;
+              case 4:
+                if (c) {
+                  c.ctrl = v;
+                  if ((v & 0xc0) === 0x40) c.widx = 0;
+                }
+                break;
+              case 5:
+                if (c) c.bal = v;
+                break;
+              case 6:
+                if (c) {
+                  if (c.ctrl & 0x40) c.dda = v & 31;
+                  else if (!(c.ctrl & 0x80)) {
+                    c.wave[c.widx] = v & 31;
+                    c.widx = (c.widx + 1) & 31;
+                  }
+                }
+                break;
+              case 7:
+                if (c && this.sel >= 4) {
+                  c.ne = (v >> 7) & 1;
+                  c.nf = v & 31;
+                }
+                break;
+              case 8:
+                this.lfoF = v;
+                break;
+              case 9:
+                this.lfoC = v;
+                if (v & 0x80) this.ch[1].phase = 0;
+                break;
+            }
+          },
+          gen(L, R, rate) {
+            if (!running || paused || rewinding) {
+              L.fill(0);
+              R.fill(0);
+              return;
+            }
+            const amp = (v) => (v ? Math.pow(2, -(31 - v) / 4) : 0),
+              lfo = (this.lfoC & 3) !== 0;
+            for (let i = 0; i < L.length; i++) {
+              let l = 0,
+                r = 0;
+              if (lfo) {
+                const c1 = this.ch[1];
+                c1.phase = (c1.phase + 3579545 / ((c1.freq || 4096) * (this.lfoF || 256) * rate)) % 32;
+              }
+              for (let k = 0; k < 6; k++) {
+                const c = this.ch[k];
+                if (!(c.ctrl & 0x80)) continue;
+                if (lfo && k === 1) continue;
+                let s;
+                if (c.ctrl & 0x40) s = (c.dda - 16) / 16;
+                else if (k >= 4 && c.ne) {
+                  c.np += 3579545 / (64 * (32 - c.nf)) / rate;
+                  while (c.np >= 1) {
+                    c.np -= 1;
+                    const b = (c.lfsr ^ (c.lfsr >> 1)) & 1;
+                    c.lfsr = (c.lfsr >> 1) | (b << 14);
+                  }
+                  s = c.lfsr & 1 ? 1 : -1;
+                } else {
+                  let fr = c.freq || 4096;
+                  if (lfo && k === 0) {
+                    const c1 = this.ch[1];
+                    fr = Math.max(1, fr + ((c1.wave[c1.phase | 0] - 16) << [0, 0, 4, 8][this.lfoC & 3]));
+                  }
+                  c.phase = (c.phase + 3579545 / (fr * rate)) % 32;
+                  s = (c.wave[c.phase | 0] - 16) / 16;
+                }
+                const a = s * amp(c.ctrl & 31);
+                l += (((a * (c.bal >> 4)) / 15) * (this.main >> 4)) / 15;
+                r += (((a * (c.bal & 15)) / 15) * (this.main & 15)) / 15;
+              }
+              L[i] = l * 0.2;
+              R[i] = r * 0.2;
+            }
+          },
+          start() {
+            const C = window.AudioContext || window.webkitAudioContext;
+            if (!C) return;
+            if (this.ac) {
+              if (this.ac.state !== "running") this.ac.resume();
+              return;
+            }
+            const ac = (this.ac = new C());
+            const g = (this.gain = ac.createGain());
+            g.gain.value = vol;
+            g.connect(ac.destination);
+            const sp = (this._sp = ac.createScriptProcessor(2048, 0, 2));
+            sp.onaudioprocess = (e) => this.gen(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1), ac.sampleRate);
+            sp.connect(g);
+          },
+        };
+
+        // ===== タイマー ($0C00) =====
+        const timer = {
+          reload: 0,
+          cnt: 0,
+          en: 0,
+          acc: 0,
+          irq: 0,
+          read(o) {
+            return o & 1 ? this.en : this.cnt & 0x7f;
+          },
+          write(o, v) {
+            if (o & 1) {
+              const e = v & 1;
+              if (e && !this.en) this.cnt = this.reload;
+              this.en = e;
+            } else this.reload = v & 0x7f;
+          },
+          tick(n) {
+            if (!this.en) return;
+            this.acc += n;
+            while (this.acc >= 1024) {
+              this.acc -= 1024;
+              if (this.cnt === 0) {
+                this.cnt = this.reload;
+                this.irq = 1;
+              } else this.cnt--;
+            }
+          },
+        };
+
+        // ===== ジョイパッド ($1000) =====
+        // bit0-3 ↑→↓← / bit4-7 I,II,Select,Run (1=押下)
+        const MASK = {
+          UP: 1,
+          RIGHT: 2,
+          DOWN: 4,
+          LEFT: 8,
+          I: 16,
+          II: 32,
+          SELECT: 64,
+          RUN: 128,
+        };
+        const KEYS = {
+          ArrowUp: MASK.UP,
+          ArrowRight: MASK.RIGHT,
+          ArrowDown: MASK.DOWN,
+          ArrowLeft: MASK.LEFT,
+          KeyX: MASK.I,
+          KeyZ: MASK.II,
+          ShiftLeft: MASK.SELECT,
+          ShiftRight: MASK.SELECT,
+          Enter: MASK.RUN,
+        };
+
+        let touchHeld = 0;
+        const pad = {
+          sel: 0,
+          keys: 0,
+          gp: 0,
+          write(v) {
+            this.sel = v & 1;
+          },
+          poll() {
+            let m = 0;
+            if (typeof navigator !== "undefined" && navigator.getGamepads) {
+              const g = [...navigator.getGamepads()].find((x) => x && x.connected);
+              if (g) {
+                const b = (i) => g.buttons[i] && g.buttons[i].pressed,
+                  ax = g.axes;
+                if (b(12) || ax[1] < -0.5) m |= MASK.UP;
+                if (b(15) || ax[0] > 0.5) m |= MASK.RIGHT;
+                if (b(13) || ax[1] > 0.5) m |= MASK.DOWN;
+                if (b(14) || ax[0] < -0.5) m |= MASK.LEFT;
+                if (b(1)) m |= MASK.I;
+                if (b(0) || b(2)) m |= MASK.II;
+                if (b(8)) m |= MASK.SELECT;
+                if (b(9)) m |= MASK.RUN;
+              }
+            }
+            this.gp = m;
+          },
+          read() {
+            const k = this.keys | this.gp | touchHeld,
+              n = this.sel ? k & 15 : (k >> 4) & 15;
+            return 0xb0 | (~n & 15);
+          },
+        };
+
+        // ===== 割り込みコントローラ ($1400) =====
+        const intc = {
+          mask: 0,
+          lines() {
+            return (vdc.irq() ? 2 : 0) | (timer.irq ? 4 : 0);
+          },
+          pending() {
+            const l = this.lines() & ~this.mask & 7;
+            if (l & 1) return 0xfff6;
+            if (l & 2) return 0xfff8;
+            if (l & 4) return 0xfffa;
+            return 0;
+          },
+          read(o) {
+            o &= 3;
+            if (o === 2) return this.mask;
+            if (o === 3) return this.lines();
+            return 0xff;
+          },
+          write(o, v) {
+            o &= 3;
+            if (o === 2) this.mask = v & 7;
+            else if (o === 3) timer.irq = 0;
+          },
+        };
+
+        // ===== I/Oページ ($FF) =====
+        const io = {
+          write(o, v) {
+            const r = o >> 10;
+            if (r === 0) vdc.write(o, v);
+            else if (r === 1) vce.write(o, v);
+            else if (r === 2) psg.write(o, v);
+            else if (r === 3) timer.write(o, v);
+            else if (r === 4) pad.write(v);
+            else if (r === 5) intc.write(o, v);
+          },
+          read(o) {
+            const r = o >> 10;
+            if (r === 0) return vdc.read(o);
+            if (r === 1) return vce.read(o);
+            if (r === 3) return timer.read(o);
+            if (r === 4) return pad.read();
+            if (r === 5) return intc.read(o);
+            return 0xff;
+          },
+        };
+
+        // ===== CPU (HuC6280) =====
+        const MC = { imm: 2, zp: 4, zpx: 4, zpy: 4, abs: 5, abx: 5, aby: 5, izp: 7, izx: 7, izy: 7 };
+        const SC = {
+          0x20: 7,
+          0x60: 7,
+          0x40: 7,
+          0x00: 8,
+          0x4c: 4,
+          0x6c: 7,
+          0x7c: 7,
+          0x48: 3,
+          0xda: 3,
+          0x5a: 3,
+          0x08: 3,
+          0x68: 4,
+          0xfa: 4,
+          0x7a: 4,
+          0x28: 4,
+          0x53: 5,
+          0x43: 4,
+          0x03: 4,
+          0x13: 4,
+          0x23: 4,
+          0x44: 8,
+        };
+
+        const cpu = {
+          a: 0,
+          x: 0,
+          y: 0,
+          sp: 0,
+          pc: 0,
+          N: 0,
+          V: 0,
+          T: 0,
+          B: 0,
+          D: 0,
+          I: 1,
+          Z: 0,
+          C: 0,
+          cycles: 0,
+          halted: false,
+          slow: 1,
+          cyc: 0,
+          reset() {
+            bus.mpr.fill(0);
+            this.a = this.x = this.y = this.sp = 0;
+            this.N = this.V = this.T = this.B = this.D = this.Z = this.C = 0;
+            this.I = 1;
+            this.pc = bus.read(0xfffe) | (bus.read(0xffff) << 8);
+            this.cycles = 0;
+            this.halted = false;
+            this.slow = 1;
+          },
+          getP() {
+            return (this.N << 7) | (this.V << 6) | (this.T << 5) | (this.B << 4) | (this.D << 3) | (this.I << 2) | (this.Z << 1) | this.C;
+          },
+          setP(v) {
+            this.N = (v >> 7) & 1;
+            this.V = (v >> 6) & 1;
+            this.T = (v >> 5) & 1;
+            this.B = (v >> 4) & 1;
+            this.D = (v >> 3) & 1;
+            this.I = (v >> 2) & 1;
+            this.Z = (v >> 1) & 1;
+            this.C = v & 1;
+          },
+          f8() {
+            const v = bus.read(this.pc);
+            this.pc = (this.pc + 1) & 0xffff;
+            return v;
+          },
+          f16() {
+            const l = this.f8();
+            return l | (this.f8() << 8);
+          },
+          rd16(a) {
+            return bus.read(a) | (bus.read((a + 1) & 0xffff) << 8);
+          },
+          nz(v) {
+            v &= 0xff;
+            this.N = v >> 7;
+            this.Z = v ? 0 : 1;
+            return v;
+          },
+          push(v) {
+            bus.write(0x2100 + this.sp, v);
+            this.sp = (this.sp - 1) & 0xff;
+          },
+          pull() {
+            this.sp = (this.sp + 1) & 0xff;
+            return bus.read(0x2100 + this.sp);
+          },
+          branch(c) {
+            const o = this.f8();
+            this.cyc = c ? 4 : 2;
+            if (c) this.pc = (this.pc + ((o << 24) >> 24)) & 0xffff;
+          },
+          call(t) {
+            const r = (this.pc - 1) & 0xffff;
+            this.push(r >> 8);
+            this.push(r & 0xff);
+            this.pc = t;
+          },
+          ea(m) {
+            this.cyc += MC[m];
+            switch (m) {
+              case "imm": {
+                const p = this.pc;
+                this.pc = (p + 1) & 0xffff;
+                return p;
+              }
+              case "zp":
+                return 0x2000 + this.f8();
+              case "zpx":
+                return 0x2000 + ((this.f8() + this.x) & 0xff);
+              case "zpy":
+                return 0x2000 + ((this.f8() + this.y) & 0xff);
+              case "abs":
+                return this.f16();
+              case "abx":
+                return (this.f16() + this.x) & 0xffff;
+              case "aby":
+                return (this.f16() + this.y) & 0xffff;
+              case "izp":
+                return this.rd16(0x2000 + this.f8());
+              case "izx":
+                return this.rd16(0x2000 + ((this.f8() + this.x) & 0xff));
+              case "izy":
+                return (this.rd16(0x2000 + this.f8()) + this.y) & 0xffff;
+            }
+          },
+          lda(m) {
+            this.a = this.nz(m);
+          },
+          ora(m) {
+            this.a = this.nz(this.a | m);
+          },
+          and(m) {
+            this.a = this.nz(this.a & m);
+          },
+          eor(m) {
+            this.a = this.nz(this.a ^ m);
+          },
+          adc(m) {
+            const a = this.a,
+              c = this.C;
+            if (this.D) {
+              let lo = (a & 15) + (m & 15) + c,
+                hi = (a >> 4) + (m >> 4);
+              if (lo > 9) {
+                lo -= 10;
+                hi++;
+              }
+              this.C = 0;
+              if (hi > 9) {
+                hi -= 10;
+                this.C = 1;
+              }
+              this.a = this.nz((hi << 4) | (lo & 15));
+            } else {
+              const r = a + m + c;
+              this.V = ~(a ^ m) & (a ^ r) & 0x80 ? 1 : 0;
+              this.C = (r >> 8) & 1;
+              this.a = this.nz(r);
+            }
+          },
+          sbc(m) {
+            const a = this.a,
+              c = 1 - this.C;
+            if (this.D) {
+              let lo = (a & 15) - (m & 15) - c,
+                hi = (a >> 4) - (m >> 4);
+              if (lo < 0) {
+                lo += 10;
+                hi--;
+              }
+              this.C = 1;
+              if (hi < 0) {
+                hi += 10;
+                this.C = 0;
+              }
+              this.a = this.nz((hi << 4) | (lo & 15));
+            } else {
+              const r = a - m - c;
+              this.V = (a ^ m) & (a ^ r) & 0x80 ? 1 : 0;
+              this.C = r >= 0 ? 1 : 0;
+              this.a = this.nz(r);
+            }
+          },
+          cp(r, m) {
+            const t = r - m;
+            this.C = t >= 0 ? 1 : 0;
+            this.nz(t);
+          },
+          cmp(m) {
+            this.cp(this.a, m);
+          },
+          bit(v, imm) {
+            this.Z = this.a & v ? 0 : 1;
+            if (!imm) {
+              this.N = v >> 7;
+              this.V = (v >> 6) & 1;
+            }
+          },
+          asl(v) {
+            this.C = (v >> 7) & 1;
+            return this.nz(v << 1);
+          },
+          lsr(v) {
+            this.C = v & 1;
+            return this.nz(v >> 1);
+          },
+          rol(v) {
+            const c = this.C;
+            this.C = (v >> 7) & 1;
+            return this.nz((v << 1) | c);
+          },
+          ror(v) {
+            const c = this.C;
+            this.C = v & 1;
+            return this.nz((v >> 1) | (c << 7));
+          },
+          inc(v) {
+            return this.nz(v + 1);
+          },
+          dec(v) {
+            return this.nz(v - 1);
+          },
+          interrupt(v) {
+            this.push(this.pc >> 8);
+            this.push(this.pc & 0xff);
+            this.push(this.getP() & ~0x10);
+            this.I = 1;
+            this.D = 0;
+            this.pc = this.rd16(v);
+            this.cycles += 8;
+          },
+          step() {
+            if (!this.I) {
+              const v = intc.pending();
+              if (v) {
+                this.interrupt(v);
+                return;
+              }
+            }
+            const op = this.f8(),
+              f = OPS[op];
+            const t = this.T;
+            this.cyc = 0;
+            if (t && (((op & 3) === 1 && op < 0x80) || op === 0x12 || op === 0x32 || op === 0x52 || op === 0x72)) {
+              const ad = 0x2000 + this.x,
+                sa = this.a;
+              this.a = bus.read(ad);
+              f();
+              bus.write(ad, this.a);
+              this.a = sa;
+              this.cyc += 3;
+            } else f();
+            if (t) this.T = 0;
+            if (SC[op]) this.cyc = SC[op];
+            this.cycles += (this.cyc || 2) * (this.slow ? 4 : 1);
+          },
+        };
+
+        const OPS = new Array(256),
+          def = (o, f) => (OPS[o] = f);
+        (() => {
+          const rmw = (m, n) => {
+            const e = cpu.ea(m);
+            cpu.cyc += 2;
+            bus.write(e, cpu[n](bus.read(e)));
+          };
+          ["ora", "and", "eor", "adc", "sta", "lda", "cmp", "sbc"].forEach((n, i) => {
+            ["izx", "zp", "imm", "abs", "izy", "zpx", "aby", "abx"].forEach((m, j) => {
+              if (n === "sta" && m === "imm") return;
+              def((i << 5) | (j << 2) | 1, () => {
+                const e = cpu.ea(m);
+                if (n === "sta") bus.write(e, cpu.a);
+                else cpu[n](bus.read(e));
+              });
+            });
+            def((i << 5) | 0x12, () => {
+              const e = cpu.ea("izp");
+              if (n === "sta") bus.write(e, cpu.a);
+              else cpu[n](bus.read(e));
+            });
+          });
+          const MM = [
+            ["zp", 6],
+            ["abs", 0xe],
+            ["zpx", 0x16],
+            ["abx", 0x1e],
+          ];
+          ["asl", "rol", "lsr", "ror"].forEach((n, i) => {
+            def((i << 5) | 0x0a, () => {
+              cpu.a = cpu[n](cpu.a);
+            });
+            MM.forEach(([m, o]) => def((i << 5) | o, () => rmw(m, n)));
+          });
+          ["dec", "inc"].forEach((n, k) => MM.forEach(([m, o]) => def((0xc0 + k * 0x20) | o, () => rmw(m, n))));
+          def(0x1a, () => {
+            cpu.a = cpu.inc(cpu.a);
+          });
+          def(0x3a, () => {
+            cpu.a = cpu.dec(cpu.a);
+          });
+          const ld = (o, m, r) =>
+            def(o, () => {
+              cpu[r] = cpu.nz(bus.read(cpu.ea(m)));
+            });
+          ld(0xa2, "imm", "x");
+          ld(0xa6, "zp", "x");
+          ld(0xae, "abs", "x");
+          ld(0xb6, "zpy", "x");
+          ld(0xbe, "aby", "x");
+          ld(0xa0, "imm", "y");
+          ld(0xa4, "zp", "y");
+          ld(0xac, "abs", "y");
+          ld(0xb4, "zpx", "y");
+          ld(0xbc, "abx", "y");
+          const st = (o, m, r) => def(o, () => bus.write(cpu.ea(m), r ? cpu[r] : 0));
+          st(0x86, "zp", "x");
+          st(0x8e, "abs", "x");
+          st(0x96, "zpy", "x");
+          st(0x84, "zp", "y");
+          st(0x8c, "abs", "y");
+          st(0x94, "zpx", "y");
+          st(0x64, "zp");
+          st(0x74, "zpx");
+          st(0x9c, "abs");
+          st(0x9e, "abx");
+          const cp = (o, m, r) => def(o, () => cpu.cp(cpu[r], bus.read(cpu.ea(m))));
+          cp(0xc0, "imm", "y");
+          cp(0xc4, "zp", "y");
+          cp(0xcc, "abs", "y");
+          cp(0xe0, "imm", "x");
+          cp(0xe4, "zp", "x");
+          cp(0xec, "abs", "x");
+          const bt = (o, m) => def(o, () => cpu.bit(bus.read(cpu.ea(m)), m === "imm"));
+          bt(0x24, "zp");
+          bt(0x2c, "abs");
+          bt(0x34, "zpx");
+          bt(0x3c, "abx");
+          bt(0x89, "imm");
+          const tb = (o, m, set) =>
+            def(o, () => {
+              const e = cpu.ea(m),
+                v = bus.read(e);
+              cpu.Z = cpu.a & v ? 0 : 1;
+              cpu.N = v >> 7;
+              cpu.V = (v >> 6) & 1;
+              bus.write(e, set ? v | cpu.a : v & ~cpu.a);
+            });
+          tb(0x04, "zp", 1);
+          tb(0x0c, "abs", 1);
+          tb(0x14, "zp", 0);
+          tb(0x1c, "abs", 0);
+          const ts = (o, m) =>
+            def(o, () => {
+              const i = cpu.f8(),
+                v = bus.read(cpu.ea(m));
+              cpu.Z = i & v ? 0 : 1;
+              cpu.N = v >> 7;
+              cpu.V = (v >> 6) & 1;
+            });
+          ts(0x83, "zp");
+          ts(0xa3, "zpx");
+          ts(0x93, "abs");
+          ts(0xb3, "abx");
+          [() => !cpu.N, () => cpu.N, () => !cpu.V, () => cpu.V, () => !cpu.C, () => cpu.C, () => !cpu.Z, () => cpu.Z].forEach((c, i) =>
+            def(0x10 + i * 0x20, () => cpu.branch(c()))
+          );
+          def(0x80, () => cpu.branch(true));
+          def(0x44, () => {
+            const o = cpu.f8();
+            cpu.call((cpu.pc + ((o << 24) >> 24)) & 0xffff);
+          });
+          for (let i = 0; i < 8; i++) {
+            def(0x0f + i * 16, () => {
+              const v = bus.read(0x2000 + cpu.f8());
+              cpu.branch(!((v >> i) & 1));
+            });
+            def(0x8f + i * 16, () => {
+              const v = bus.read(0x2000 + cpu.f8());
+              cpu.branch((v >> i) & 1);
+            });
+            def(0x07 + i * 16, () => {
+              const a = 0x2000 + cpu.f8();
+              bus.write(a, bus.read(a) & ~(1 << i));
+            });
+            def(0x87 + i * 16, () => {
+              const a = 0x2000 + cpu.f8();
+              bus.write(a, bus.read(a) | (1 << i));
+            });
+          }
+          def(0x4c, () => {
+            cpu.pc = cpu.f16();
+          });
+          def(0x6c, () => {
+            cpu.pc = cpu.rd16(cpu.f16());
+          });
+          def(0x7c, () => {
+            cpu.pc = cpu.rd16((cpu.f16() + cpu.x) & 0xffff);
+          });
+          def(0x20, () => {
+            const t = cpu.f16();
+            cpu.call(t);
+          });
+          def(0x60, () => {
+            const l = cpu.pull(),
+              h = cpu.pull();
+            cpu.pc = (((h << 8) | l) + 1) & 0xffff;
+          });
+          def(0x40, () => {
+            cpu.setP(cpu.pull());
+            const l = cpu.pull(),
+              h = cpu.pull();
+            cpu.pc = (h << 8) | l;
+          });
+          def(0x00, () => {
+            cpu.f8();
+            cpu.push(cpu.pc >> 8);
+            cpu.push(cpu.pc & 0xff);
+            cpu.push(cpu.getP() | 0x10);
+            cpu.I = 1;
+            cpu.D = 0;
+            cpu.pc = cpu.rd16(0xfff6);
+          });
+          def(0xea, () => {});
+          def(0xaa, () => {
+            cpu.x = cpu.nz(cpu.a);
+          });
+          def(0xa8, () => {
+            cpu.y = cpu.nz(cpu.a);
+          });
+          def(0x8a, () => {
+            cpu.a = cpu.nz(cpu.x);
+          });
+          def(0x98, () => {
+            cpu.a = cpu.nz(cpu.y);
+          });
+          def(0xba, () => {
+            cpu.x = cpu.nz(cpu.sp);
+          });
+          def(0x9a, () => {
+            cpu.sp = cpu.x;
+          });
+          def(0x62, () => {
+            cpu.a = 0;
+          });
+          def(0x82, () => {
+            cpu.x = 0;
+          });
+          def(0xc2, () => {
+            cpu.y = 0;
+          });
+          def(0x22, () => {
+            [cpu.a, cpu.x] = [cpu.x, cpu.a];
+          });
+          def(0x42, () => {
+            [cpu.a, cpu.y] = [cpu.y, cpu.a];
+          });
+          def(0x02, () => {
+            [cpu.x, cpu.y] = [cpu.y, cpu.x];
+          });
+          def(0xe8, () => {
+            cpu.x = cpu.inc(cpu.x);
+          });
+          def(0xc8, () => {
+            cpu.y = cpu.inc(cpu.y);
+          });
+          def(0xca, () => {
+            cpu.x = cpu.dec(cpu.x);
+          });
+          def(0x88, () => {
+            cpu.y = cpu.dec(cpu.y);
+          });
+          def(0x48, () => cpu.push(cpu.a));
+          def(0x68, () => {
+            cpu.a = cpu.nz(cpu.pull());
+          });
+          def(0xda, () => cpu.push(cpu.x));
+          def(0xfa, () => {
+            cpu.x = cpu.nz(cpu.pull());
+          });
+          def(0x5a, () => cpu.push(cpu.y));
+          def(0x7a, () => {
+            cpu.y = cpu.nz(cpu.pull());
+          });
+          def(0x08, () => cpu.push(cpu.getP() | 0x10));
+          def(0x28, () => {
+            cpu.setP(cpu.pull());
+          });
+          def(0x18, () => {
+            cpu.C = 0;
+          });
+          def(0x38, () => {
+            cpu.C = 1;
+          });
+          def(0x58, () => {
+            cpu.I = 0;
+          });
+          def(0x78, () => {
+            cpu.I = 1;
+          });
+          def(0xb8, () => {
+            cpu.V = 0;
+          });
+          def(0xd8, () => {
+            cpu.D = 0;
+          });
+          def(0xf8, () => {
+            cpu.D = 1;
+          });
+          def(0x54, () => {
+            cpu.slow = 1;
+          });
+          def(0xd4, () => {
+            cpu.slow = 0;
+          });
+          def(0xf4, () => {
+            cpu.T = 1;
+          });
+          [0x03, 0x13, 0x23].forEach((o, i) =>
+            def(o, () => {
+              vdc.write([0, 2, 3][i], cpu.f8());
+            })
+          );
+          def(0x43, () => {
+            const m = cpu.f8();
+            for (let i = 0; i < 8; i++)
+              if ((m >> i) & 1) {
+                cpu.a = bus.mpr[i];
+                break;
+              }
+          });
+          def(0x53, () => {
+            const m = cpu.f8();
+            for (let i = 0; i < 8; i++) if ((m >> i) & 1) bus.mpr[i] = cpu.a;
+          });
+          const blk = (o, sd, dd) =>
+            def(o, () => {
+              let s = cpu.f16(),
+                d = cpu.f16(),
+                n = cpu.f16() || 0x10000;
+              for (let i = 0; i < n; i++) {
+                bus.write(d, bus.read(s));
+                s = (s + sd(i)) & 0xffff;
+                d = (d + dd(i)) & 0xffff;
+              }
+              cpu.cyc = 17 + 6 * n;
+            });
+          blk(0x73, () => 1, () => 1);
+          blk(0xc3, () => -1, () => -1);
+          blk(0xd3, () => 1, () => 0);
+          blk(0xe3, () => 1, (i) => (i & 1 ? -1 : 1));
+          blk(0xf3, (i) => (i & 1 ? -1 : 1), () => 1);
+        })();
+
+        for (let i = 0; i < 256; i++)
+          if (!OPS[i]) {
+            OPS[i] = () => {};
+            OPS[i].nop = true;
+          }
+        for (let i = 0; i < 8; i++) {
+          SC[0x0f + i * 16] = 6;
+          SC[0x8f + i * 16] = 6;
+        }
+
+        // ===== ステート保存/復元 (巻き戻し・クイックセーブ用) =====
+        function grabState() {
+          return {
+            ram: bus.ram.slice(),
+            mpr: bus.mpr.slice(),
+            sel: bus.sel,
+            vdc: {
+              regs: vdc.regs.slice(),
+              vram: vdc.vram.slice(),
+              satb: vdc.satb.slice(),
+              ar: vdc.ar,
+              status: vdc.status,
+              rd: vdc.rd,
+              line: vdc.line,
+              yc: vdc.yc,
+              nextLine: vdc.nextLine,
+              W: vdc.W,
+              satbPending: vdc.satbPending,
+            },
+            vce: {
+              pal: vce.pal.slice(),
+              cr: vce.cr,
+              cta: vce.cta,
+            },
+            psg: {
+              sel: psg.sel,
+              main: psg.main,
+              lfoF: psg.lfoF,
+              lfoC: psg.lfoC,
+              ch: psg.ch.map((c) => ({
+                freq: c.freq,
+                ctrl: c.ctrl,
+                bal: c.bal,
+                wave: c.wave.slice(),
+                widx: c.widx,
+                dda: c.dda,
+                phase: c.phase,
+                ne: c.ne,
+                nf: c.nf,
+                np: c.np,
+                lfsr: c.lfsr,
+              })),
+            },
+            timer: { reload: timer.reload, cnt: timer.cnt, en: timer.en, acc: timer.acc, irq: timer.irq },
+            intc: { mask: intc.mask },
+            pad: { sel: pad.sel },
+            cpu: {
+              a: cpu.a,
+              x: cpu.x,
+              y: cpu.y,
+              sp: cpu.sp,
+              pc: cpu.pc,
+              N: cpu.N,
+              V: cpu.V,
+              T: cpu.T,
+              B: cpu.B,
+              D: cpu.D,
+              I: cpu.I,
+              Z: cpu.Z,
+              C: cpu.C,
+              cycles: cpu.cycles,
+              halted: cpu.halted,
+              slow: cpu.slow,
+            },
+          };
+        }
+
+        function putState(st) {
+          if (!st) return false;
+          bus.ram.set(st.ram);
+          bus.mpr.set(st.mpr);
+          bus.sel = st.sel;
+          vdc.regs.set(st.vdc.regs);
+          vdc.vram.set(st.vdc.vram);
+          vdc.satb.set(st.vdc.satb);
+          Object.assign(vdc, {
+            ar: st.vdc.ar,
+            status: st.vdc.status,
+            rd: st.vdc.rd,
+            line: st.vdc.line,
+            yc: st.vdc.yc,
+            nextLine: st.vdc.nextLine,
+            W: st.vdc.W,
+            satbPending: st.vdc.satbPending,
+          });
+          vce.pal.set(st.vce.pal);
+          vce.cr = st.vce.cr;
+          vce.cta = st.vce.cta;
+          psg.sel = st.psg.sel;
+          psg.main = st.psg.main;
+          psg.lfoF = st.psg.lfoF;
+          psg.lfoC = st.psg.lfoC;
+          st.psg.ch.forEach((c, i) => {
+            Object.assign(psg.ch[i], {
+              freq: c.freq,
+              ctrl: c.ctrl,
+              bal: c.bal,
+              widx: c.widx,
+              dda: c.dda,
+              phase: c.phase,
+              ne: c.ne,
+              nf: c.nf,
+              np: c.np,
+              lfsr: c.lfsr,
+            });
+            psg.ch[i].wave.set(c.wave);
+          });
+          Object.assign(timer, st.timer);
+          intc.mask = st.intc.mask;
+          pad.sel = st.pad.sel;
+          Object.assign(cpu, st.cpu);
+          return true;
+        }
+
+        function grabShot() {
+          const c = document.createElement("canvas");
+          c.width = scr.width;
+          c.height = scr.height;
+          c.getContext("2d").drawImage(scr, 0, 0);
+          return c;
+        }
+
+        function clearSnaps() {
+          snaps = [];
+          sinceSnap = 0;
+        }
+
+        function pushSnap() {
+          snaps.push({ s: grabState(), c: grabShot() });
+          while (snaps.length > SNAP_MAX) snaps.shift();
+        }
+
+        // ===== 実行ループ =====
+        function runFrame() {
+          pad.poll();
+          const tl = vdc.total();
+          for (let i = 0; i < tl && !cpu.halted; i++) {
+            vdc.nextLine += 455;
+            while (cpu.cycles < vdc.nextLine && !cpu.halted) cpu.step();
+            vdc.scanline();
+            timer.tick(455);
+          }
+          const W = vdc.W;
+          if (scr.width !== W) scr.width = W;
+          sctx.putImageData(simg, 0, 0, 0, 0, W, 240);
+        }
+
+        function tick(t) {
+          requestAnimationFrame(tick);
+          padRewind(t);
+          if (!running || paused || rewinding) {
+            lastT = t;
+            return;
+          }
+          acc += Math.max(0, Math.min(t - lastT, 100));
+          lastT = t;
+          const fr = 1000 / 60.05;
+          let n = 0;
+          while (acc >= fr && !cpu.halted && n < 3) {
+            runFrame();
+            acc -= fr;
+            n++;
+            fpsN++;
+          }
+          if (acc > fr * 3) acc = 0;
+          if (n) {
+            sinceSnap += n;
+            if (sinceSnap >= SNAP_EVERY) {
+              sinceSnap = 0;
+              pushSnap();
+            }
+          }
+          if (t - fpsT >= 1000) {
+            status(romName + " " + fpsN + " fps");
+            fpsN = 0;
+            fpsT = t;
+          }
+        }
+
+        function boot() {
+          clearSnaps();
+          bus.ram.fill(0);
+          vdc.reset();
+          vce.reset();
+          intc.mask = 0;
+          timer.en = timer.irq = timer.acc = 0;
+          psg.reset();
+          fb.fill(0xff000000);
+          sctx.putImageData(simg, 0, 0);
+          cpu.reset();
+          acc = 0;
+        }
+
+        // ZIP展開
+        async function unzip(buf) {
+          const v = new DataView(buf),
+            u = new Uint8Array(buf);
+          let e = buf.byteLength - 22;
+          while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+          if (e < 0) return null;
+          let p = v.getUint32(e + 16, true);
+          const n = v.getUint16(e + 10, true);
+          for (let i = 0; i < n; i++) {
+            if (v.getUint32(p, true) !== 0x02014b50) break;
+            const meth = v.getUint16(p + 10, true),
+              csz = v.getUint32(p + 20, true),
+              nl = v.getUint16(p + 28, true),
+              el = v.getUint16(p + 30, true),
+              cl = v.getUint16(p + 32, true),
+              lo = v.getUint32(p + 42, true);
+            const name = new TextDecoder().decode(u.subarray(p + 46, p + 46 + nl));
+            p += 46 + nl + el + cl;
+            if (!/\.(pce|bin|sgx)$/i.test(name)) continue;
+            const ds = lo + 30 + v.getUint16(lo + 26, true) + v.getUint16(lo + 28, true),
+              data = u.subarray(ds, ds + csz);
+            if (meth === 0) return data.slice().buffer;
+            if (meth === 8) return await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();
+          }
+          return null;
+        }
+
+        async function openRom(f) {
+          if (rewinding) closeRewind(false);
+          let buf = await f.arrayBuffer();
+          const u8 = new Uint8Array(buf);
+          if (u8[0] === 0x50 && u8[1] === 0x4b) {
+            const z = await unzip(buf);
+            if (!z) {
+              toast("ZIP内にROMが見つかりません");
+              return;
+            }
+            buf = z;
+          }
+          if (buf.byteLength < 0x2000) {
+            toast("PCエンジンのROMとして読み込めませんでした");
+            return;
+          }
+          psg.start();
+          bus.load(buf);
+          romName = f.name.replace(/\.[^.]+$/, "");
+          boot();
+          running = true;
+          paused = false;
+          $("empty").style.display = "none";
+          document.title = romName + " - PC Engine エミュレータ";
+          lastT = performance.now();
+          fpsT = lastT;
+          fpsN = 0;
+        }
+
+        // クイックセーブ / ロード (localStorage)
+        let quickSlot = null;
+        function saveState() {
+          if (!running) return;
+          quickSlot = grabState();
+          toast("ステートをセーブしました");
+        }
+        function loadState() {
+          if (!running) return;
+          if (!quickSlot) {
+            toast("セーブしたステートがありません");
+            return;
+          }
+          putState(quickSlot);
+          clearSnaps();
+          runFrame();
+          toast("ステートをロードしました");
+        }
+
+        function togglePause() {
+          if (!running) return;
+          paused = !paused;
+          if (paused) {
+            status(romName + " 一時停止中");
+          } else {
+            lastT = performance.now();
+          }
+        }
+
+        // ================= 巻き戻し画面 =================
+        const rwEl = $("rw"),
+          rwTrack = $("rwTrack"),
+          rwStrip = $("rwStrip"),
+          rwCv = $("rwCv");
+
+        function rwShow(instant) {
+          const th = rwTrack.children,
+            it = rwList[rwSel],
+            el = th[rwSel];
+          for (let i = 0; i < th.length; i++) th[i].classList.toggle("sel", i === rwSel);
+          if (rwCv.width !== it.c.width || rwCv.height !== it.c.height) {
+            rwCv.width = it.c.width;
+            rwCv.height = it.c.height;
+          }
+          rwCv.getContext("2d").drawImage(it.c, 0, 0);
+          const last = rwList.length - 1;
+          $("rwTime").textContent =
+            rwSel === last ? "現在" : "−" + ((rwSince + (last - 1 - rwSel) * SNAP_EVERY) / 60).toFixed(1) + "秒";
+          if (instant) rwTrack.style.transition = "none";
+          rwTrack.style.transform =
+            "translateX(" + (rwStrip.clientWidth / 2 - (el.offsetLeft + el.offsetWidth / 2)) + "px)";
+          if (instant) {
+            void rwTrack.offsetWidth;
+            rwTrack.style.transition = "";
+          }
+        }
+
+        function rwMove(d) {
+          const n = Math.max(0, Math.min(rwList.length - 1, rwSel + d));
+          if (n !== rwSel) {
+            rwSel = n;
+            rwShow();
+          }
+        }
+
+        function openRewind() {
+          if (!running || rewinding) return;
+          if (!snaps.length) {
+            toast("まだ巻き戻せる履歴がありません");
+            return;
+          }
+          rwPresent = { s: grabState(), c: grabShot() };
+          rwList = snaps.concat([rwPresent]);
+          rwSince = sinceSnap;
+          rewinding = true;
+          pad.keys = 0;
+          ptrs = {};
+          recalc();
+          rwTrack.textContent = "";
+          rwList.forEach((it, i) => {
+            const d = document.createElement("div"),
+              c = document.createElement("canvas");
+            d.className = "th";
+            d.dataset.i = i;
+            c.width = 128;
+            c.height = 96;
+            c.getContext("2d").drawImage(it.c, 0, 0, 128, 96);
+            d.appendChild(c);
+            rwTrack.appendChild(d);
+          });
+          rwSel = rwList.length - 1;
+          rwEl.classList.add("on");
+          rwEl.setAttribute("aria-hidden", "false");
+          rwShow(true);
+        }
+
+        function closeRewind(ok) {
+          if (!rewinding) return;
+          const it = rwList[rwSel];
+          if (ok && it !== rwPresent) {
+            if (putState(it.s)) {
+              const k = snaps.indexOf(it);
+              if (k >= 0) snaps.length = k + 1;
+              sinceSnap = 0;
+              paused = false;
+              sctx.drawImage(it.c, 0, 0);
+              toast("巻き戻しました");
+            }
+          }
+          rewinding = false;
+          rwList = [];
+          rwPresent = null;
+          rwTrack.textContent = "";
+          rwEl.classList.remove("on");
+          rwEl.setAttribute("aria-hidden", "true");
+          pad.keys = 0;
+          acc = 0;
+          lastT = performance.now();
+        }
+
+        function rwKey(e) {
+          const c = e.code;
+          if (c === "ArrowLeft") rwMove(-1);
+          else if (c === "ArrowRight") rwMove(1);
+          else if (e.repeat) return e.preventDefault();
+          else if (c === "KeyZ" || c === "Escape" || c === "Backspace" || c === "KeyE") closeRewind(false);
+          else if (c === "KeyX" || c === "Enter" || c === "Space") closeRewind(true);
+          e.preventDefault();
+        }
+
+        function padRewind(t) {
+          const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+          let g = null;
+          for (let i = 0; i < pads.length; i++)
+            if (pads[i] && pads[i].connected) {
+              g = pads[i];
+              break;
+            }
+          if (!g) {
+            padPrev = {};
+            return;
+          }
+          const bt = (n) => !!(g.buttons[n] && g.buttons[n].pressed);
+          const cur = {
+            zl: bt(6),
+            zr: bt(7),
+            l: bt(14) || g.axes[0] < -0.5,
+            r: bt(15) || g.axes[0] > 0.5,
+            a: bt(1),
+            b: bt(0),
+          };
+          if (!rewinding) {
+            if (cur.zl && cur.zr && !(padPrev.zl && padPrev.zr)) openRewind();
+          } else if (cur.a && !padPrev.a) closeRewind(true);
+          else if (cur.b && !padPrev.b) closeRewind(false);
+          else {
+            const d = cur.l ? -1 : cur.r ? 1 : 0;
+            if (!d) padDir = 0;
+            else if (d !== padDir) {
+              padDir = d;
+              padNext = t + 350;
+              rwMove(d);
+            } else if (t >= padNext) {
+              padNext = t + 70;
+              rwMove(d);
+            }
+          }
+          padPrev = cur;
+        }
+
+        $("rwBtn").onclick = openRewind;
+        $("rwCancel").onclick = () => closeRewind(false);
+        $("rwOk").onclick = () => closeRewind(true);
+
+        let drag = null;
+        rwStrip.addEventListener("pointerdown", (e) => {
+          drag = { x: e.clientX, i: rwSel, moved: false };
+          try {
+            rwStrip.setPointerCapture(e.pointerId);
+          } catch (x) {}
+        });
+        rwStrip.addEventListener("pointermove", (e) => {
+          if (!drag || !rewinding) return;
+          const dx = e.clientX - drag.x;
+          if (Math.abs(dx) > 8) drag.moved = true;
+          if (drag.moved) {
+            const ch = rwTrack.children,
+              w = ch.length > 1 ? ch[1].offsetLeft - ch[0].offsetLeft : 100,
+              n = Math.max(0, Math.min(rwList.length - 1, drag.i - Math.round(dx / w)));
+            if (n !== rwSel) {
+              rwSel = n;
+              rwShow();
+            }
+          }
+        });
+        ["pointerup", "pointercancel"].forEach((n) => {
+          rwStrip.addEventListener(n, (e) => {
+            const d = drag;
+            drag = null;
+            if (!d || d.moved || n === "pointercancel" || !rewinding) return;
+            const t = document.elementFromPoint(e.clientX, e.clientY),
+              th = t && t.closest && t.closest(".th");
+            if (!th) return;
+            const i = +th.dataset.i;
+            if (i === rwSel) closeRewind(true);
+            else {
+              rwSel = i;
+              rwShow();
+            }
+          });
+        });
+        rwEl.addEventListener(
+          "wheel",
+          (e) => {
+            e.preventDefault();
+            rwMove((e.deltaY || e.deltaX) > 0 ? 1 : -1);
+          },
+          { passive: false }
+        );
+        rwEl.addEventListener("contextmenu", (e) => e.preventDefault());
+
+        // ===== UIイベント & ショートカット =====
+        $("pick2").onclick = () => $("file").click();
+        $("file").onchange = (e) => {
+          const f = e.target.files[0];
+          e.target.value = "";
+          if (f) openRom(f);
+        };
+
+        function resetGame() {
+          if (running) {
+            boot();
+            toast("リセットしました");
+          }
+        }
+        function setVol(d) {
+          vol = Math.max(0, Math.min(1, Math.round((vol + d) * 20) / 20));
+          if (psg.gain) psg.gain.gain.value = vol;
+          toast("音量 " + Math.round(vol * 100) + "%");
+        }
+        function fullscreen() {
+          if (document.fullscreenElement) document.exitFullscreen();
+          else if (stage.requestFullscreen) stage.requestFullscreen();
+        }
+
+        ["dragenter", "dragover"].forEach((n) => {
+          window.addEventListener(n, (e) => {
+            e.preventDefault();
+            stage.classList.add("drag");
+          });
+        });
+        ["dragleave", "drop"].forEach((n) => {
+          window.addEventListener(n, (e) => {
+            e.preventDefault();
+            stage.classList.remove("drag");
+          });
+        });
+        window.addEventListener("drop", (e) => {
+          const f = e.dataTransfer && e.dataTransfer.files[0];
+          if (f) openRom(f);
+        });
+
+        window.addEventListener("keydown", (e) => {
+          if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+          if (rewinding) return rwKey(e);
+          if (KEYS[e.code]) {
+            pad.keys |= KEYS[e.code];
+            e.preventDefault();
+          } else if (e.code === "Digit1" && !e.repeat) saveState();
+          else if (e.code === "Digit2" && !e.repeat) loadState();
+          else if (e.repeat) return;
+          else if (e.code === "KeyE") openRewind();
+          else if (e.code === "KeyP") togglePause();
+          else if (e.code === "KeyO") $("file").click();
+          else if (e.code === "KeyR") resetGame();
+          else if (e.code === "KeyF") fullscreen();
+          else if (e.code === "Minus") setVol(-0.1);
+          else if (e.code === "Equal") setVol(0.1);
+        });
+        window.addEventListener("keyup", (e) => {
+          if (KEYS[e.code]) {
+            pad.keys &= ~KEYS[e.code];
+            e.preventDefault();
+          }
+        });
+        window.addEventListener("blur", () => {
+          pad.keys = 0;
+        });
+        window.addEventListener("pointerdown", () => {
+          if (psg.ac && psg.ac.state !== "running") psg.ac.resume();
+        });
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) {
+            if (running && !paused) {
+              togglePause();
+              autoPaused = true;
+            }
+          } else if (autoPaused) {
+            autoPaused = false;
+            if (paused) togglePause();
+          }
+        });
+
+        // ===== バーチャルパッド =====
+        const tp = $("tp");
+        let ptrs = {};
+        const THUMB = 0.72;
+        function padHits(padEl, px, py, on) {
+          const bs = padEl.querySelectorAll("[data-b]");
+          for (let i = 0; i < bs.length; i++) {
+            const r = bs[i].getBoundingClientRect(),
+              rad = r.width / 2,
+              dx = px - (r.left + rad),
+              dy = py - (r.top + r.height / 2);
+            if (Math.sqrt(dx * dx + dy * dy) < rad * (1 + THUMB)) on[bs[i].dataset.b] = 1;
+          }
+        }
+        function recalc() {
+          let m = 0;
+          const on = {};
+          for (const id in ptrs) {
+            const o = ptrs[id];
+            if (o.el.classList.contains("pad")) padHits(o.el, o.x, o.y, on);
+            else on[o.el.dataset.b] = 1;
+          }
+          if (on.LEFT && on.RIGHT) on.LEFT = on.RIGHT = 0;
+          if (on.UP && on.DOWN) on.UP = on.DOWN = 0;
+          for (const n in on) if (on[n]) m |= MASK[n];
+          touchHeld = m;
+          Array.prototype.forEach.call(tp.querySelectorAll("[data-b]"), (b) => {
+            b.classList.toggle("p", !!on[b.dataset.b]);
+          });
+        }
+        tp.addEventListener("pointerdown", (e) => {
+          const el = e.target.closest("[data-b],.pad");
+          if (!el) return;
+          e.preventDefault();
+          try {
+            el.setPointerCapture(e.pointerId);
+          } catch (x) {}
+          ptrs[e.pointerId] = { el, x: e.clientX, y: e.clientY };
+          recalc();
+        });
+        tp.addEventListener("pointermove", (e) => {
+          const o = ptrs[e.pointerId];
+          if (o) {
+            o.x = e.clientX;
+            o.y = e.clientY;
+            recalc();
+          }
+        });
+        ["pointerup", "pointercancel"].forEach((n) => {
+          tp.addEventListener(n, (e) => {
+            delete ptrs[e.pointerId];
+            recalc();
+          });
+        });
+        tp.addEventListener("contextmenu", (e) => e.preventDefault());
+
+        // iOS Safari ピンチ・ダブルタップズーム抑止
+        ["gesturestart", "gesturechange", "gestureend"].forEach((n) => {
+          document.addEventListener(n, (e) => e.preventDefault());
+        });
+        let lastTouchEnd = 0;
+        document.addEventListener(
+          "touchend",
+          (e) => {
+            const now = Date.now();
+            if (now - lastTouchEnd < 350 && e.target.tagName !== "BUTTON") e.preventDefault();
+            lastTouchEnd = now;
+          },
+          { passive: false }
+        );
+        document.addEventListener(
+          "touchmove",
+          (e) => {
+            if (e.touches.length > 1) e.preventDefault();
+          },
+          { passive: false }
+        );
+        window.addEventListener(
+          "pointerdown",
+          (e) => {
+            if (e.pointerType === "touch") tp.classList.add("on");
+          },
+          true
+        );
+        window.addEventListener(
+          "keydown",
+          () => {
+            tp.classList.remove("on");
+          },
+          true
+        );
+
+        status("ROMを読み込んでください");
+        requestAnimationFrame(tick);
+      })();
+    </script>
+  </body>
+</html>
