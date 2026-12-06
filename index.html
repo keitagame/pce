@@ -995,7 +995,8 @@
             const amp = (v) => (v ? Math.pow(2, -(31 - v) / 4) : 0),
               lv = (n) => (n ? Math.pow(2, -(15 - n) / 2) : 0),
               lfo = (this.lfoC & 3) !== 0,
-              cdOn = cdda.st === 2 || cdda.cnt > 0;
+              cdOn = cdda.st === 2 || cdda.cnt > 0,
+              adOn = adpcm.playing || adpcm.cnt > 0;
             for (let i = 0; i < L.length; i++) {
               let l = 0,
                 r = 0;
@@ -1030,14 +1031,20 @@
                 l += a * lv(c.bal >> 4) * lv(this.main >> 4);
                 r += a * lv(c.bal & 15) * lv(this.main & 15);
               }
+              let ml = l * 0.2,
+                mr = r * 0.2;
               if (cdOn) {
                 cdda.pull(rate);
-                L[i] = l * 0.2 + cdda.oL * 0.5;
-                R[i] = r * 0.2 + cdda.oR * 0.5;
-              } else {
-                L[i] = l * 0.2;
-                R[i] = r * 0.2;
+                ml += cdda.oL * 0.5;
+                mr += cdda.oR * 0.5;
               }
+              if (adOn) {
+                adpcm.pull(rate);
+                ml += adpcm.o * 0.5;
+                mr += adpcm.o * 0.5;
+              }
+              L[i] = ml;
+              R[i] = mr;
             }
           },
           start() {
@@ -1172,7 +1179,7 @@
         };
 
         // ===== CD-ROM² (ステップ1: ディスク読み込み + CDC/SCSI + データ読み出し) =====
-        // 未対応(今後のステップ): ADPCM再生 / アーケードカード
+        // 未対応(今後のステップ): 音量フェード / アーケードカード
         const CD_SECTOR = 95454; // 7.159MHz / 75 セクタ/秒
         const bcd = (v) => (((v / 10) | 0) << 4) | v % 10;
         const unbcd = (v) => (v >> 4) * 10 + (v & 15);
@@ -2007,6 +2014,121 @@
           },
         };
 
+        // ===== ADPCM 再生 (MSM5205 相当 / 4bit ADPCM, 低位ニブルが先) =====
+        const adpcm = {
+          playing: 0,
+          pa: 0, // 再生開始アドレス ($180D bit3 でラッチしたアドレス)
+          pp: 0, // 再生中のアドレス
+          len: 0, // 残りバイト数
+          half: 0, // 0=低位ニブル 1=高位ニブル
+          sig: 0,
+          idx: 0,
+          endF: 0,
+          halfF: 0,
+          rate: 0, // $180E の下位4bit: 32kHz / (16 - rate)
+          ctl: 0,
+          nacc: 0,
+          oacc: 0,
+          cur: 0,
+          ring: new Int16Array(16384),
+          rr: 0,
+          rw: 0,
+          cnt: 0,
+          ph: 0,
+          p0: 0,
+          c0: 0,
+          o: 0,
+          STEP: [16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552],
+          ADJ: [-1, -1, -1, -1, 2, 4, 6, 8],
+          flush() {
+            this.rr = this.rw = this.cnt = 0;
+            this.ph = this.p0 = this.c0 = 0;
+          },
+          reset() {
+            this.playing = this.endF = this.halfF = this.ctl = 0;
+            this.len = this.pa = this.pp = this.half = this.sig = this.idx = this.cur = 0;
+            this.nacc = this.oacc = 0;
+            this.flush();
+          },
+          start() {
+            this.pp = this.pa;
+            this.half = 0;
+            this.sig = 0;
+            this.idx = 0;
+            this.cur = 0;
+            this.endF = this.halfF = 0;
+            cd.p3 &= ~0x0c;
+            if (!this.len) this.len = 0x10000;
+            this.nacc = this.oacc = 0;
+            this.playing = 1;
+          },
+          stop() {
+            this.playing = 0;
+            this.cur = 0;
+          },
+          step() {
+            const b = cd.aram[this.pp],
+              n = this.half ? b >> 4 : b & 15,
+              st = this.STEP[this.idx];
+            let d = st >> 3;
+            if (n & 1) d += st >> 2;
+            if (n & 2) d += st >> 1;
+            if (n & 4) d += st;
+            if (n & 8) d = -d;
+            this.sig = Math.max(-2048, Math.min(2047, this.sig + d));
+            this.idx = Math.max(0, Math.min(48, this.idx + this.ADJ[n & 7]));
+            this.cur = this.sig * 16;
+            if (!this.half) {
+              this.half = 1;
+              return;
+            }
+            this.half = 0;
+            this.pp = (this.pp + 1) & 0xffff;
+            this.len--;
+            if (this.len === 0x8000) {
+              this.halfF = 1;
+              cd.p3 |= 4; // ADPCM 半分到達
+            }
+            if (this.len <= 0) {
+              this.endF = 1;
+              cd.p3 |= 8; // ADPCM 終了
+              this.stop();
+            }
+          },
+          advance(cyc) {
+            if (!this.playing) return;
+            const per = 223.72 * (16 - this.rate);
+            this.nacc += cyc;
+            while (this.nacc >= per && this.playing) {
+              this.nacc -= per;
+              this.step();
+            }
+            this.oacc += cyc;
+            while (this.oacc >= 162.34) {
+              this.oacc -= 162.34;
+              if (this.cnt < 16384) {
+                this.ring[this.rw] = this.cur;
+                this.rw = (this.rw + 1) & 16383;
+                this.cnt++;
+              }
+            }
+          },
+          pull(rate) {
+            const adj = this.cnt > 6000 ? 1.01 : this.cnt < 1500 ? 0.99 : 1;
+            this.ph += (44100 / rate) * adj;
+            while (this.ph >= 1) {
+              this.ph -= 1;
+              this.p0 = this.c0;
+              if (this.cnt > 0) {
+                this.c0 = this.ring[this.rr];
+                this.rr = (this.rr + 1) & 16383;
+                this.cnt--;
+              } else this.c0 = 0;
+            }
+            this.o = (this.p0 + (this.c0 - this.p0) * this.ph) / 32768;
+          },
+        };
+
         // CDコントローラ (SCSI バス + $1800-$180F)
         const CD_PH = { FREE: 0, CMD: 1, DIN: 2, STAT: 3, MSG: 4, BUSY: 5 };
         const CD_FIELDS = ["ph", "bsy", "req", "msg", "cdl", "io", "db", "ack", "p2", "p3", "tog", "st", "sk", "need", "bp", "bl", "small", "rlba", "rn", "rt", "reading", "head", "bramOn"];
@@ -2079,6 +2201,7 @@
           reset() {
             this.rst();
             cdda.stop();
+            adpcm.reset();
             this.aram.fill(0);
             this.aa = this.wp = this.rp = this.rb = this.dma = 0;
             this.p2 = 0;
@@ -2095,7 +2218,7 @@
             this.setPhase(CD_PH.FREE);
           },
           grab() {
-            const s = { cmd: this.cmd.slice(), buf: this.buf.slice(), da: { st: cdda.st, mode: cdda.mode, start: cdda.start, end: cdda.end, pos: cdda.pos, sub: cdda.sub }, bram: this.bram.slice(), aram: this.aram.slice(), aa: this.aa, wp: this.wp, rp: this.rp, rb: this.rb, dma: this.dma };
+            const s = { cmd: this.cmd.slice(), buf: this.buf.slice(), ad: { playing: adpcm.playing, pa: adpcm.pa, pp: adpcm.pp, len: adpcm.len, half: adpcm.half, sig: adpcm.sig, idx: adpcm.idx, endF: adpcm.endF, halfF: adpcm.halfF, rate: adpcm.rate, ctl: adpcm.ctl }, da: { st: cdda.st, mode: cdda.mode, start: cdda.start, end: cdda.end, pos: cdda.pos, sub: cdda.sub }, bram: this.bram.slice(), aram: this.aram.slice(), aa: this.aa, wp: this.wp, rp: this.rp, rb: this.rb, dma: this.dma };
             CD_FIELDS.forEach((k) => (s[k] = this[k]));
             return s;
           },
@@ -2104,6 +2227,11 @@
             this.cmd = s.cmd.slice();
             this.buf.set(s.buf);
             this.bram.set(s.bram);
+            if (s.ad) {
+              Object.assign(adpcm, s.ad);
+              adpcm.nacc = adpcm.oacc = adpcm.cur = 0;
+              adpcm.flush();
+            }
             if (s.da) {
               Object.assign(cdda, s.da);
               cdda.frac = 0;
@@ -2245,8 +2373,8 @@
                 this.rb = this.aram[this.rp];
                 return v;
               }
-              case 0xc: // ADPCM 状態 (停止中・ビジーなし)
-                return 0;
+              case 0xc: // ADPCM 状態: bit0=終了 bit3=再生中 (ビジーは常になし)
+                return (adpcm.endF ? 1 : 0) | (adpcm.playing ? 8 : 0);
               default:
                 return 0; // $1805/$1806 CD-DA, $180B/$180D-$180F: 今後のステップ
             }
@@ -2300,8 +2428,15 @@
                 this.dma = v & 3 ? 1 : 0;
                 this.pump();
                 break;
+              case 0xe:
+                adpcm.rate = v & 15;
+                break;
               case 0xd:
-                if (v & 0x80) this.wp = this.rp = this.aa = this.rb = 0;
+                if (v & 0x80) {
+                  this.wp = this.rp = this.aa = this.rb = 0;
+                  adpcm.reset();
+                  this.p3 &= ~0x0c;
+                }
                 if (v & 1) this.wp = (this.aa + this.woff) & 0xffff; // 書き込みアドレス設定 (woff: 補正)
                 if (v & 8) {
                   // 読み出しアドレス設定 (roff: 補正)
@@ -2309,7 +2444,18 @@
                   this.rc = 0;
                   this.rp = (this.aa + this.roff) & 0xffff;
                   this.rb = this.aram[this.rp];
+                  adpcm.pa = this.aa; // 再生開始アドレス
                 }
+                if (v & 0x10) {
+                  // 再生長 (バイト数) の設定
+                  adpcm.len = this.aa;
+                  adpcm.halfF = 0;
+                  this.p3 &= ~4;
+                }
+                if (v & 0x40) {
+                  if (!(adpcm.ctl & 0x40)) adpcm.start();
+                } else if (adpcm.playing) adpcm.stop();
+                adpcm.ctl = v;
                 break;
               case 7:
                 if (v & 0x80) this.bramOn = true;
@@ -2466,6 +2612,7 @@
           },
           tick(n) {
             cdda.advance(n);
+            adpcm.advance(n);
             if (this.dma) this.pump();
             if (this.bramDirty && (this.bt += n) > 7159090) {
               this.bt = 0;
@@ -4080,6 +4227,7 @@
             t += "非ゼロ: VRAM " + nv + "/32768  パレット " + np + "/512  SATB " + ns + "/256  RAM " + nb + "/8192\n";
             if (bus.cdm) {
               t += "\nCD ph:" + cd.ph + " BSY" + cd.bsy + " REQ" + cd.req + " MSG" + cd.msg + " C/D" + cd.cdl + " I/O" + cd.io + " ACK" + cd.ack + " db:" + h(cd.db, 2) + " p2:" + h(cd.p2, 2) + " p3:" + h(cd.p3, 2) + " cmd:" + cd.cmd.map((x) => h(x, 2)).join(" ") + " disc:" + (disc.ok ? "OK" : "なし") + "\n";
+              t += "ADPCM再生 play:" + adpcm.playing + " pp:" + h(adpcm.pp, 4) + " len:" + adpcm.len + " rate:" + adpcm.rate + " (" + Math.round(32000 / (16 - adpcm.rate)) + "Hz) end:" + adpcm.endF + " half:" + adpcm.halfF + " ring:" + adpcm.cnt + "\n";
               t += "CDDA st:" + cdda.st + " mode:" + cdda.mode + " pos:" + cdda.pos + " end:" + cdda.end + " ring:" + cdda.cnt + "\n";
               t += "ADPCM dma:" + cd.dma + " wp:" + h(cd.wp, 4) + " rp:" + h(cd.rp, 4) + " aa:" + h(cd.aa, 4) + " bp:" + cd.bp + " rn:" + cd.rn + " 読回数:" + cd.rcl + "/" + cd.rc + " 無効読み" + -cd.roff + " 書込補正" + cd.woff + "  書込: " + cd.alog.join(" ") + "\n";
               t += "トラック: " + disc.tracks.map((k) => "T" + k.num + (k.audio ? "(A)" : "(D)") + " 開始" + k.start + " 終了" + k.end + " off" + k.off).join(" | ") + " 総" + disc.leadout + "\n";
