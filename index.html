@@ -450,7 +450,7 @@
       <div id="status" hidden></div>
       <div id="stage">
         <canvas id="screen" width="256" height="240" aria-label="ゲーム画面"></canvas>
-        <div id="empty"><button class="primary" id="pick2">ROMを開く</button></div>
+        <div id="empty"><button class="primary" id="pick2">ROM / CDを開く</button></div>
       </div>
     </main>
     <div id="toast" role="status"></div>
@@ -477,7 +477,7 @@
       <button id="rwBtn" type="button" aria-label="巻き戻し">&#9194;</button>
       <div id="ss"><b data-b="SELECT">Select</b><b data-b="RUN">Run</b></div>
     </div>
-    <input type="file" id="file" accept=".pce,.bin,.sgx,.zip" hidden />
+    <input type="file" id="file" accept=".pce,.bin,.sgx,.zip,.cue,.iso,.img,.chd" multiple hidden />
 
     <script>
       (function () {
@@ -529,14 +529,14 @@
         };
 
         let tt = 0;
-        function toast(t) {
+        function toast(t, ms) {
           const e = $("toast");
           e.textContent = t;
           e.className = "on";
           clearTimeout(tt);
           tt = setTimeout(() => {
             e.className = "";
-          }, 2200);
+          }, ms || 2200);
         }
         function status(t) {
           $("status").textContent = t;
@@ -553,6 +553,9 @@
           n: 0,
           p: 1,
           sel: 0,
+          cdm: false, // CD-ROM²モード (System Card + CD用RAM)
+          cram: new Uint8Array(0x10000), // $80-$87 CD-ROM² RAM 64KB
+          sram: new Uint8Array(0x30000), // $68-$7F Super System Card RAM 192KB
           load(buf) {
             let d = new Uint8Array(buf);
             if (d.length % 0x2000 === 512) d = d.subarray(512);
@@ -563,6 +566,7 @@
             };
             if (d.length >= 0x2000 && d[0x1fff] < 0xe0 && rev(d[0x1fff]) >= 0xe0) d = d.map(rev);
             this.rom = d;
+            this.cdm = false;
             this.sel = 0;
             this.n = 0;
             this.sf2 = d.length > 0x100000;
@@ -587,6 +591,11 @@
           read(a) {
             const b = this.mpr[a >> 13],
               o = a & 0x1fff;
+            if (this.cdm) {
+              if (b >= 0x68 && b < 0x80) return this.sram[(b - 0x68) * 0x2000 + o];
+              if (b >= 0x80 && b < 0x88) return this.cram[(b - 0x80) * 0x2000 + o];
+              if (b === 0xf7) return cd.bramOn ? cd.bram[o & 0x7ff] : 0xff;
+            }
             if (b < 0x80) {
               const v = this.sf2 && b >= 0x40 ? this.rom[b * 0x2000 + (this.sel % this.blk) * 0x80000 + o] : this.rom[this.bm[b] * 0x2000 + o];
               return v === undefined ? 0xff : v;
@@ -599,7 +608,14 @@
           write(a, v) {
             const b = this.mpr[a >> 13],
               o = a & 0x1fff;
-            if (b >= 0xf8 && b <= 0xfb) this.ram[o] = v & 0xff;
+            if (this.cdm && ((b >= 0x68 && b < 0x88) || b === 0xf7)) {
+              if (b < 0x80) this.sram[(b - 0x68) * 0x2000 + o] = v & 0xff;
+              else if (b < 0x88) this.cram[(b - 0x80) * 0x2000 + o] = v & 0xff;
+              else if (cd.bramOn) {
+                cd.bram[o & 0x7ff] = v & 0xff;
+                cd.bramDirty = 1;
+              }
+            } else if (b >= 0xf8 && b <= 0xfb) this.ram[o] = v & 0xff;
             else if (b === 0xff) io.write(o, v & 0xff);
             else if (this.sf2 && b === 0 && (o & 0x1ff0) === 0x1ff0) this.sel = o & 15;
             else dbg.unh("W", b, o, v);
@@ -978,7 +994,8 @@
             }
             const amp = (v) => (v ? Math.pow(2, -(31 - v) / 4) : 0),
               lv = (n) => (n ? Math.pow(2, -(15 - n) / 2) : 0),
-              lfo = (this.lfoC & 3) !== 0;
+              lfo = (this.lfoC & 3) !== 0,
+              cdOn = cdda.st === 2 || cdda.cnt > 0;
             for (let i = 0; i < L.length; i++) {
               let l = 0,
                 r = 0;
@@ -1013,8 +1030,14 @@
                 l += a * lv(c.bal >> 4) * lv(this.main >> 4);
                 r += a * lv(c.bal & 15) * lv(this.main & 15);
               }
-              L[i] = l * 0.2;
-              R[i] = r * 0.2;
+              if (cdOn) {
+                cdda.pull(rate);
+                L[i] = l * 0.2 + cdda.oL * 0.5;
+                R[i] = r * 0.2 + cdda.oR * 0.5;
+              } else {
+                L[i] = l * 0.2;
+                R[i] = r * 0.2;
+              }
             }
           },
           start() {
@@ -1126,7 +1149,7 @@
         const intc = {
           mask: 0,
           lines() {
-            return (vdc.irq() ? 2 : 0) | (timer.irq ? 4 : 0);
+            return (vdc.irq() ? 2 : 0) | (timer.irq ? 4 : 0) | (cd.irq() ? 1 : 0);
           },
           pending() {
             const l = this.lines() & ~this.mask & 7;
@@ -1148,6 +1171,1320 @@
           },
         };
 
+        // ===== CD-ROM² (ステップ1: ディスク読み込み + CDC/SCSI + データ読み出し) =====
+        // 未対応(今後のステップ): ADPCM再生 / アーケードカード
+        const CD_SECTOR = 95454; // 7.159MHz / 75 セクタ/秒
+        const bcd = (v) => (((v / 10) | 0) << 4) | v % 10;
+        const unbcd = (v) => (v >> 4) * 10 + (v & 15);
+        const lbaMsf = (l) => {
+          l += 150;
+          return [(l / 4500) | 0, ((l / 75) | 0) % 60, l % 75];
+        };
+        const msf = (s) => {
+          const m = /(\d+):(\d+):(\d+)/.exec(s);
+          return m ? (+m[1] * 60 + +m[2]) * 75 + +m[3] : 0;
+        };
+        const ZERO_SEC = new Uint8Array(2352);
+
+        // ===== CHD (v5) リーダー =====
+        // 対応: 圧縮マップ / zlib / lzma / cdzl / cdlz。cdfl(FLAC音声)はステップ2のCD-DAで対応予定(今は無音)
+        const inflateRaw = async (u8) => new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+
+        function lzmaDecode(src, outLen) {
+          const lc = 3,
+            lp = 0,
+            pb = 2,
+            out = new Uint8Array(outLen);
+          let pos = 1,
+            range = 0xffffffff,
+            code = 0;
+          for (let i = 0; i < 4; i++) code = code * 256 + (src[pos++] || 0);
+          const P = (n) => new Uint16Array(n).fill(1024);
+          const isMatch = P(192),
+            isRep = P(12),
+            isRepG0 = P(12),
+            isRepG1 = P(12),
+            isRepG2 = P(12),
+            isRep0Long = P(192),
+            posSlot = P(256),
+            posDec = P(115),
+            align = P(16),
+            lit = P(0x300 << (lc + lp));
+          const mkLen = () => ({ c: P(2), low: P(128), mid: P(128), high: P(256) }),
+            lenD = mkLen(),
+            repD = mkLen();
+          const norm = () => {
+            if (range < 0x1000000) {
+              range *= 256;
+              code = code * 256 + (pos < src.length ? src[pos] : 0);
+              pos++;
+            }
+          };
+          const bit = (p, i) => {
+            const v = p[i],
+              bound = (range >>> 11) * v;
+            let b;
+            if (code < bound) {
+              range = bound;
+              p[i] = v + ((2048 - v) >>> 5);
+              b = 0;
+            } else {
+              range -= bound;
+              code -= bound;
+              p[i] = v - (v >>> 5);
+              b = 1;
+            }
+            norm();
+            return b;
+          };
+          const tree = (p, base, n) => {
+            let m = 1;
+            for (let i = 0; i < n; i++) m = (m << 1) | bit(p, base + m);
+            return m - (1 << n);
+          };
+          const rtree = (p, base, n) => {
+            let m = 1,
+              s = 0;
+            for (let i = 0; i < n; i++) {
+              const b = bit(p, base + m);
+              m = (m << 1) | b;
+              s |= b << i;
+            }
+            return s;
+          };
+          const direct = (n) => {
+            let r = 0;
+            for (let i = 0; i < n; i++) {
+              range = Math.floor(range / 2);
+              let b = 0;
+              if (code >= range) {
+                code -= range;
+                b = 1;
+              }
+              r = r * 2 + b;
+              norm();
+            }
+            return r;
+          };
+          const dlen = (d, ps) => {
+            if (!bit(d.c, 0)) return tree(d.low, ps << 3, 3);
+            if (!bit(d.c, 1)) return 8 + tree(d.mid, ps << 3, 3);
+            return 16 + tree(d.high, 0, 8);
+          };
+          const ddist = (len) => {
+            const ps = tree(posSlot, (len < 4 ? len : 3) << 6, 6);
+            if (ps < 4) return ps;
+            const nd = (ps >> 1) - 1;
+            let d = (2 | (ps & 1)) * 2 ** nd;
+            if (ps < 14) d += rtree(posDec, d - ps, nd);
+            else {
+              d += direct(nd - 4) * 16;
+              d += rtree(align, 0, 4);
+            }
+            return d;
+          };
+          let state = 0,
+            rep0 = 0,
+            rep1 = 0,
+            rep2 = 0,
+            rep3 = 0,
+            o = 0;
+          while (o < outLen) {
+            const ps = o & ((1 << pb) - 1);
+            if (!bit(isMatch, (state << 4) + ps)) {
+              const prev = o ? out[o - 1] : 0,
+                base = 0x300 * (((o & ((1 << lp) - 1)) << lc) + (prev >> (8 - lc)));
+              let sym = 1;
+              if (state >= 7) {
+                let mb = out[o - rep0 - 1];
+                do {
+                  const mbit = (mb >> 7) & 1;
+                  mb <<= 1;
+                  const b = bit(lit, base + ((1 + mbit) << 8) + sym);
+                  sym = (sym << 1) | b;
+                  if (mbit !== b) break;
+                } while (sym < 0x100);
+              }
+              while (sym < 0x100) sym = (sym << 1) | bit(lit, base + sym);
+              out[o++] = sym & 255;
+              state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
+              continue;
+            }
+            let len;
+            if (bit(isRep, state)) {
+              if (!o) throw new Error("LZMA data error");
+              if (!bit(isRepG0, state)) {
+                if (!bit(isRep0Long, (state << 4) + ps)) {
+                  state = state < 7 ? 9 : 11;
+                  out[o] = out[o - rep0 - 1];
+                  o++;
+                  continue;
+                }
+              } else {
+                let d;
+                if (!bit(isRepG1, state)) d = rep1;
+                else {
+                  if (!bit(isRepG2, state)) d = rep2;
+                  else {
+                    d = rep3;
+                    rep3 = rep2;
+                  }
+                  rep2 = rep1;
+                }
+                rep1 = rep0;
+                rep0 = d;
+              }
+              len = dlen(repD, ps);
+              state = state < 7 ? 8 : 11;
+            } else {
+              rep3 = rep2;
+              rep2 = rep1;
+              rep1 = rep0;
+              len = dlen(lenD, ps);
+              state = state < 7 ? 7 : 10;
+              rep0 = ddist(len);
+              if (rep0 === 0xffffffff) break;
+            }
+            len += 2;
+            if (rep0 + 1 > o) throw new Error("LZMA data error");
+            for (let i = 0; i < len && o < outLen; i++, o++) out[o] = out[o - rep0 - 1];
+          }
+          return out;
+        }
+
+        // MSB先頭のビットリーダー
+        function bitReader(u8) {
+          let pos = 0,
+            buf = 0,
+            nb = 0;
+          const peek = (n) => {
+            while (nb < n) {
+              buf = (buf << 8) | (pos < u8.length ? u8[pos++] : 0);
+              nb += 8;
+            }
+            return (buf >>> (nb - n)) & ((1 << n) - 1);
+          };
+          const skip = (n) => {
+            peek(n);
+            nb -= n;
+            buf &= (1 << nb) - 1;
+          };
+          const read = (n) => {
+            let v = 0;
+            while (n > 0) {
+              const k = Math.min(n, 16),
+                x = peek(k);
+              skip(k);
+              v = v * (1 << k) + x;
+              n -= k;
+            }
+            return v;
+          };
+          return { peek, skip, read };
+        }
+
+        // ===== FLAC デコーダ (CHD cdfl 用: ヘッダ無しのフレーム列, 16bit/2ch) =====
+        function flacDecode(u8, total) {
+          const L = new Int32Array(total),
+            R = new Int32Array(total);
+          let bp = 0;
+          const bits = (n) => {
+            let v = 0;
+            while (n > 0) {
+              const byte = u8[bp >> 3] || 0,
+                av = 8 - (bp & 7),
+                tk = Math.min(av, n);
+              v = v * (1 << tk) + ((byte >> (av - tk)) & ((1 << tk) - 1));
+              bp += tk;
+              n -= tk;
+            }
+            return v;
+          };
+          const sbits = (n) => {
+            if (!n) return 0;
+            const v = bits(n);
+            return v >= 2 ** (n - 1) ? v - 2 ** n : v;
+          };
+          const un = () => {
+            let q = 0;
+            while (!bits(1)) if (++q > 1e6) throw new Error("FLAC data error");
+            return q;
+          };
+          const FIX = [[], [1], [2, -1], [3, -3, 1], [4, -6, 4, -1]];
+          const sub = (bs, bps) => {
+            bits(1);
+            const type = bits(6);
+            let wasted = 0;
+            if (bits(1)) wasted = un() + 1;
+            const b = bps - wasted,
+              out = new Float64Array(bs);
+            if (type === 0) out.fill(sbits(b));
+            else if (type === 1) for (let i = 0; i < bs; i++) out[i] = sbits(b);
+            else if (type >= 8 && type <= 12) lpc(out, bs, b, type - 8, FIX[type - 8], 0);
+            else if (type >= 32) {
+              const order = type - 31;
+              for (let i = 0; i < order; i++) out[i] = sbits(b);
+              const prec = bits(4) + 1,
+                shift = sbits(5),
+                co = [];
+              for (let i = 0; i < order; i++) co.push(sbits(prec));
+              resid(out, bs, order);
+              for (let i = order; i < bs; i++) {
+                let sum = 0;
+                for (let j = 0; j < order; j++) sum += co[j] * out[i - 1 - j];
+                out[i] += Math.floor(sum / 2 ** shift);
+              }
+            } else throw new Error("FLAC subframe error");
+            if (wasted) for (let i = 0; i < bs; i++) out[i] *= 2 ** wasted;
+            return out;
+          };
+          const resid = (out, bs, order) => {
+            const method = bits(2),
+              po = bits(4),
+              np = 1 << po,
+              pb = method ? 5 : 4,
+              esc = method ? 31 : 15;
+            let idx = order;
+            for (let p = 0; p < np; p++) {
+              const prm = bits(pb),
+                n = p === 0 ? (bs >> po) - order : bs >> po;
+              if (prm === esc) {
+                const nb = bits(5);
+                for (let i = 0; i < n; i++) out[idx++] = sbits(nb);
+              } else
+                for (let i = 0; i < n; i++) {
+                  const v = un() * 2 ** prm + (prm ? bits(prm) : 0),
+                    h = Math.floor(v / 2);
+                  out[idx++] = v % 2 ? -h - 1 : h;
+                }
+            }
+          };
+          const lpc = (out, bs, b, order, co) => {
+            for (let i = 0; i < order; i++) out[i] = sbits(b);
+            resid(out, bs, order);
+            for (let i = order; i < bs; i++) {
+              let sum = 0;
+              for (let j = 0; j < order; j++) sum += co[j] * out[i - 1 - j];
+              out[i] += sum;
+            }
+          };
+          let done = 0;
+          while (done < total) {
+            bp = (bp + 7) & ~7;
+            if (bp >> 3 >= u8.length - 2) break;
+            if (bits(14) !== 0x3ffe) throw new Error("FLAC sync error");
+            bits(2);
+            const bsc = bits(4),
+              rc = bits(4),
+              ca = bits(4),
+              ssc = bits(3);
+            bits(1);
+            const b0 = bits(8),
+              nb = b0 >= 0xfc ? 5 : b0 >= 0xf8 ? 4 : b0 >= 0xf0 ? 3 : b0 >= 0xe0 ? 2 : b0 >= 0xc0 ? 1 : 0;
+            for (let i = 0; i < nb; i++) bits(8);
+            const bs = bsc === 1 ? 192 : bsc >= 2 && bsc <= 5 ? 576 << (bsc - 2) : bsc === 6 ? bits(8) + 1 : bsc === 7 ? bits(16) + 1 : 256 << (bsc - 8);
+            if (rc === 12) bits(8);
+            else if (rc === 13 || rc === 14) bits(16);
+            bits(8);
+            const ss = [16, 8, 12, 16, 16, 20, 24, 16][ssc];
+            const nch = ca < 8 ? ca + 1 : 2;
+            if (nch > 2) throw new Error("FLAC channel error");
+            const chs = [];
+            for (let c = 0; c < nch; c++) chs.push(sub(bs, ss + ((ca === 8 && c === 1) || (ca === 9 && c === 0) || (ca === 10 && c === 1) ? 1 : 0)));
+            bp = (bp + 7) & ~7;
+            bits(16);
+            const n = Math.min(bs, total - done);
+            for (let i = 0; i < n; i++) {
+              let l,
+                r;
+              if (ca === 8) {
+                l = chs[0][i];
+                r = l - chs[1][i];
+              } else if (ca === 9) {
+                r = chs[1][i];
+                l = chs[0][i] + r;
+              } else if (ca === 10) {
+                const sd = chs[1][i],
+                  mid = chs[0][i] * 2 + (sd & 1);
+                l = (mid + sd) / 2;
+                r = (mid - sd) / 2;
+              } else {
+                l = chs[0][i];
+                r = nch > 1 ? chs[1][i] : l;
+              }
+              L[done + i] = l;
+              R[done + i] = r;
+            }
+            done += bs;
+          }
+          return [L, R];
+        }
+
+        async function openChd(file) {
+          const rd = async (o, n) => new Uint8Array(await file.slice(o, o + n).arrayBuffer());
+          const h = await rd(0, 124),
+            dv = new DataView(h.buffer);
+          if (h.length < 124 || String.fromCharCode(...h.subarray(0, 8)) !== "MComprHD") throw new Error("CHDファイルではありません");
+          if (dv.getUint32(12) !== 5) throw new Error("CHD v5 のみ対応です (このファイルは v" + dv.getUint32(12) + ")。chdman で作り直してください");
+          const comps = [0, 1, 2, 3].map((i) => (h[16 + i * 4] ? String.fromCharCode(...h.subarray(16 + i * 4, 20 + i * 4)) : "")),
+            u64 = (o) => dv.getUint32(o) * 4294967296 + dv.getUint32(o + 4),
+            logical = u64(32),
+            mapOff = u64(40),
+            metaOff = u64(48),
+            hb = dv.getUint32(56),
+            nh = Math.ceil(logical / hb);
+          if (!hb || hb % 2448) throw new Error("CD用のCHDではありません");
+          // --- マップ ---
+          const map = new Array(nh);
+          if (!comps[0]) {
+            const m = await rd(mapOff, nh * 4),
+              mv = new DataView(m.buffer);
+            for (let i = 0; i < nh; i++) map[i] = { t: 4, o: mv.getUint32(i * 4) * hb, l: hb };
+          } else {
+            const mh = await rd(mapOff, 16),
+              mv = new DataView(mh.buffer),
+              mlen = mv.getUint32(0),
+              first = mv.getUint16(4) * 4294967296 + mv.getUint32(6),
+              lbits = mh[12],
+              sbits = mh[13],
+              br = bitReader(await rd(mapOff + 16, mlen));
+            const nb = new Uint8Array(16);
+            for (let c = 0; c < 16; ) {
+              let n = br.read(4);
+              if (n !== 1) nb[c++] = n;
+              else {
+                n = br.read(4);
+                if (n === 1) nb[c++] = 1;
+                else {
+                  let r = br.read(4) + 3;
+                  while (r-- > 0 && c < 16) nb[c++] = n;
+                }
+              }
+            }
+            const hist = new Array(33).fill(0);
+            nb.forEach((n) => n && hist[n]++);
+            let cur = 0;
+            for (let l = 32; l > 0; l--) {
+              const nx = (cur + hist[l]) >> 1;
+              hist[l] = cur;
+              cur = nx;
+            }
+            const look = new Uint16Array(256);
+            for (let s = 0; s < 16; s++)
+              if (nb[s]) {
+                const code = hist[nb[s]]++,
+                  sh = 8 - nb[s];
+                for (let k = 0; k < 1 << sh; k++) look[(code << sh) + k] = (s << 5) | nb[s];
+              }
+            const dec = () => {
+              const e = look[br.peek(8)];
+              br.skip(e & 31);
+              return e >> 5;
+            };
+            const types = new Uint8Array(nh);
+            let rep = 0,
+              last = 0;
+            for (let i = 0; i < nh; i++) {
+              if (rep > 0) {
+                types[i] = last;
+                rep--;
+              } else {
+                const v = dec();
+                if (v === 7) {
+                  types[i] = last;
+                  rep = 2 + dec();
+                } else if (v === 8) {
+                  types[i] = last;
+                  const a = dec();
+                  rep = 18 + (a << 4) + dec();
+                } else types[i] = last = v;
+              }
+            }
+            let off = first,
+              lastSelf = 0;
+            for (let i = 0; i < nh; i++) {
+              const t = types[i];
+              let o = off,
+                l = 0,
+                tt = t;
+              if (t <= 3) {
+                l = br.read(lbits);
+                off += l;
+                br.read(16);
+              } else if (t === 4) {
+                l = hb;
+                off += l;
+                br.read(16);
+              } else if (t === 5) {
+                o = lastSelf = br.read(sbits);
+                tt = 5;
+              } else if (t === 9 || t === 10) {
+                if (t === 10) lastSelf++;
+                o = lastSelf;
+                tt = 5;
+              } else throw new Error("親CHDを必要とするファイルは未対応です");
+              map[i] = { t: tt, o, l };
+            }
+          }
+          // --- ハンク ---
+          const hcache = new Map();
+          const decodeHunk = async (n) => {
+            const e = map[n];
+            if (!e) throw new Error("hunk range");
+            if (e.t === 5) return hunk(e.o);
+            const raw = await rd(e.o, e.l);
+            if (e.t === 4) return raw;
+            const tag = comps[e.t];
+            if (tag === "zlib") return inflateRaw(raw);
+            if (tag === "lzma") return lzmaDecode(raw, hb);
+            if (tag === "cdzl" || tag === "cdlz" || tag === "cdfl") {
+              const fr = hb / 2448,
+                out = new Uint8Array(hb);
+              if (tag === "cdfl") {
+                // FLAC音声 → 2352バイト/フレームのビッグエンディアン16bitステレオに並べ直す
+                const n = fr * 588,
+                  ch = flacDecode(raw, n);
+                for (let i = 0; i < n; i++) {
+                  const o = ((i / 588) | 0) * 2448 + (i % 588) * 4,
+                    l = ch[0][i],
+                    r = ch[1][i];
+                  out[o] = (l >> 8) & 255;
+                  out[o + 1] = l & 255;
+                  out[o + 2] = (r >> 8) & 255;
+                  out[o + 3] = r & 255;
+                }
+                return out;
+              }
+              const ecc = (fr + 7) >> 3,
+                cl = hb < 65536 ? 2 : 3,
+                bl = cl === 2 ? (raw[ecc] << 8) | raw[ecc + 1] : (raw[ecc] << 16) | (raw[ecc + 1] << 8) | raw[ecc + 2],
+                hd = ecc + cl,
+                part = raw.subarray(hd, hd + bl),
+                base = tag === "cdlz" ? lzmaDecode(part, fr * 2352) : await inflateRaw(part);
+              for (let i = 0; i < fr; i++) out.set(base.subarray(i * 2352, (i + 1) * 2352), i * 2448);
+              return out; // サブコードは使わない / ECC再生成は不要(ユーザーデータのみ使用)
+            }
+            throw new Error("未対応のCHD圧縮方式: " + tag);
+          };
+          const hunk = async (n) => {
+            let c = hcache.get(n);
+            if (c) return c;
+            c = await decodeHunk(n);
+            hcache.set(n, c);
+            while (hcache.size > 8) hcache.delete(hcache.keys().next().value);
+            return c;
+          };
+          // --- メタデータ (トラック情報) ---
+          const tr = [];
+          for (let mo = metaOff, g = 0; mo && g < 1000; g++) {
+            const mh = await rd(mo, 16),
+              tag = String.fromCharCode(...mh.subarray(0, 4)),
+              len = (mh[5] << 16) | (mh[6] << 8) | mh[7],
+              mdv = new DataView(mh.buffer);
+            if (tag === "CHT2" || tag === "CHTR") {
+              const s = new TextDecoder().decode(await rd(mo + 16, len)),
+                q = (k) => (new RegExp(k + ":(\\S+)").exec(s) || [])[1];
+              tr.push({ num: +q("TRACK"), type: q("TYPE") || "MODE1", frames: +q("FRAMES"), pre: +(q("PREGAP") || 0), pgt: q("PGTYPE") || "" });
+            }
+            mo = mdv.getUint32(8) * 4294967296 + mdv.getUint32(12);
+          }
+          if (!tr.length) throw new Error("CHDにCDのトラック情報がありません");
+          return { fph: hb / 2448, hunk, tracks: tr };
+        }
+
+        const disc = {
+          ok: false,
+          name: "",
+          tracks: [],
+          leadout: 0,
+          cache: new Map(),
+          loading: new Set(),
+          err: 0,
+          clear() {
+            this.ok = false;
+            this.tracks = [];
+            this.leadout = 0;
+            this.cache.clear();
+            this.loading.clear();
+            this.err = 0;
+          },
+          trackAt(l) {
+            const t = this.tracks;
+            for (let i = t.length - 1; i >= 0; i--) if (l >= t[i].begin) return t[i];
+            return null;
+          },
+          trackNum(n) {
+            return this.tracks.find((t) => t.num === n) || null;
+          },
+          // 非同期でファイルから読み、同期のCDCにはキャッシュ越しに渡す
+          fetch(t, fp) {
+            if (t.chd) {
+              const fph = t.chd.fph,
+                hn = ((t.cs + fp) / fph) | 0,
+                key = "c" + hn;
+              if (this.loading.has(key)) return;
+              this.loading.add(key);
+              t.chd
+                .hunk(hn)
+                .then((buf) => {
+                  for (let i = 0; i < fph; i++) {
+                    const f2 = hn * fph + i - t.cs;
+                    if (f2 >= 0 && f2 < t.ff) this.cache.set(t.fb + f2, buf.subarray(i * 2448, i * 2448 + 2352));
+                  }
+                  while (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value);
+                  this.loading.delete(key);
+                })
+                .catch((e) => {
+                  this.loading.delete(key);
+                  if (!this.err++) toast("CHDの展開に失敗: " + (e.message || e), 4000);
+                });
+              return;
+            }
+            const s0 = fp & ~31,
+              key = t.id + ":" + s0,
+              n = Math.min(32, t.ff - s0);
+            if (n <= 0 || this.loading.has(key)) return;
+            this.loading.add(key);
+            t.file
+              .slice(s0 * t.ssz, (s0 + n) * t.ssz)
+              .arrayBuffer()
+              .then((ab) => {
+                for (let i = 0; i < n; i++) this.cache.set(t.fb + s0 + i, new Uint8Array(ab, i * t.ssz, t.ssz));
+                while (this.cache.size > 1024) this.cache.delete(this.cache.keys().next().value);
+                this.loading.delete(key);
+              })
+              .catch(() => {
+                this.loading.delete(key);
+                if (!this.err++) toast("ディスクの読み込みに失敗しました", 3000);
+              });
+          },
+          // ファイル上の1セクタ分 (ssz バイト)。読み込み中は null
+          raw(l) {
+            const c = this.cache.get(l);
+            if (c) {
+              if ((l & 7) === 0) this.warm(l);
+              return c;
+            }
+            const t = this.trackAt(l);
+            if (!t) return ZERO_SEC;
+            const fp = l - t.fb;
+            if (fp < 0 || fp >= t.ff) return ZERO_SEC;
+            this.fetch(t, fp);
+            return null;
+          },
+          warm(l) {
+            const t = this.trackAt(l + 32);
+            if (!t) return;
+            const fp = l + 32 - t.fb;
+            if (fp >= 0 && fp < t.ff && !this.cache.has(l + 32)) this.fetch(t, fp);
+          },
+          // データ部 2048 バイト。読み込み中は null
+          sector(l) {
+            const r = this.raw(l);
+            if (!r) return null;
+            if (r === ZERO_SEC) return ZERO_SEC.subarray(0, 2048);
+            const t = this.trackAt(l);
+            return r.subarray(t.off, t.off + 2048);
+          },
+          // entries: [{file, tracks:[{num,audio,ssz,off,pre,i0,i1}]}]
+          layout(entries) {
+            let base = 0,
+              id = 0;
+            const all = [];
+            for (const e of entries) {
+              const ssz = e.tracks[0].ssz,
+                ff = Math.floor(e.file.size / ssz);
+              let b = base;
+              for (const t of e.tracks) {
+                b += t.pre;
+                Object.assign(t, { id: id++, file: e.file, fb: b, ff, start: b + t.i1, begin: b + (t.i0 !== null ? t.i0 : t.i1) - t.pre });
+                all.push(t);
+              }
+              base = b + ff;
+            }
+            all.forEach((t, i) => {
+              t.end = i + 1 < all.length ? all[i + 1].begin : base;
+            });
+            this.tracks = all;
+            this.leadout = base;
+            this.ok = all.length > 0 && base > 0;
+          },
+          probeInfo: "",
+          // データトラック先頭付近で最初に非ゼロのセクタを探す (デバッグ用)
+          async probe() {
+            const t = this.tracks.find((k) => !k.audio);
+            if (!t) return (this.probeInfo = "データトラックなし");
+            this.probeInfo = "探索中...";
+            let nz = 0,
+              first = null;
+            const end = Math.min(t.end, t.begin + 600);
+            for (let l = t.begin; l < end; l++) {
+              let s = null;
+              for (let g = 0; g < 400 && !(s = this.sector(l)); g++) await new Promise((r) => setTimeout(r, 5));
+              if (!s) {
+                this.probeInfo = "読み込み待ちタイムアウト LBA" + l;
+                return;
+              }
+              if (s.some((b) => b)) {
+                nz++;
+                if (first === null) first = [l, Array.from(s.subarray(0, 16), (b) => b.toString(16).padStart(2, "0")).join(" ")];
+              }
+            }
+            this.probeInfo = "T" + t.num + " 開始(begin)" + t.begin + " 先頭(start)" + t.start + " fb" + t.fb + " ff" + t.ff + " | 先頭600セクタ中の非ゼロ " + nz + " 個" + (first ? " / 最初の非ゼロ LBA" + first[0] + " (start+" + (first[0] - t.start) + "): " + first[1] : " / 全部ゼロ");
+          },
+          async loadChd(f) {
+            this.clear();
+            const c = await openChd(f);
+            let lba = 0,
+              cs = 0,
+              id = 0;
+            const all = [];
+            for (const m of c.tracks) {
+              const audio = m.type === "AUDIO",
+                off = audio ? 0 : /MODE2_RAW/.test(m.type) ? 24 : /RAW/.test(m.type) ? 16 : 0,
+                begin = lba,
+                start = lba + m.pre;
+              all.push({ num: m.num, audio, ssz: 2352, off, id: id++, chd: c, cs, ff: m.frames, begin, start, fb: begin, be: true });
+              lba = begin + m.frames; // プリギャップ分もCHD内に実データとして含まれる
+              cs += (m.frames + 3) & ~3;
+            }
+            const s = all[0].start; // 先頭トラックの INDEX01 を LBA 0 にする
+            all.forEach((t, i) => {
+              t.begin -= s;
+              t.start -= s;
+              t.fb -= s;
+            });
+            all.forEach((t, i) => {
+              t.end = i + 1 < all.length ? all[i + 1].begin : lba - s;
+            });
+            this.tracks = all;
+            this.leadout = lba - s;
+            this.name = f.name.replace(/\.[^.]+$/, "");
+            this.ok = this.leadout > 0;
+          },
+          async load(list) {
+            this.clear();
+            const cue = list.find((f) => /\.cue$/i.test(f.name)),
+              others = list.filter((f) => f !== cue);
+            let entries = [];
+            if (cue) {
+              const text = await cue.text(),
+                byName = new Map(others.map((f) => [f.name.toLowerCase(), f]));
+              let cf = null,
+                ct = null,
+                m;
+              for (const raw of text.split(/\r?\n/)) {
+                const l = raw.trim();
+                if ((m = /^FILE\s+(?:"([^"]+)"|(\S+))/i.exec(l))) {
+                  const nm = m[1] || m[2],
+                    f = byName.get(nm.split(/[\\/]/).pop().toLowerCase()) || (others.length === 1 ? others[0] : null);
+                  if (!f) throw new Error("CUEが参照するファイルが選択されていません: " + nm);
+                  cf = { file: f, tracks: [] };
+                  entries.push(cf);
+                  ct = null;
+                } else if ((m = /^TRACK\s+(\d+)\s+(\S+)/i.exec(l))) {
+                  if (!cf) continue;
+                  const mode = m[2].toUpperCase(),
+                    audio = mode === "AUDIO";
+                  let ssz = 2352,
+                    off = 0;
+                  if (!audio) {
+                    const q = /\/(\d+)/.exec(mode);
+                    ssz = q ? +q[1] : 2048;
+                    off = ssz === 2352 ? (mode.startsWith("MODE2") ? 24 : 16) : ssz === 2336 ? 8 : 0;
+                  }
+                  ct = { num: +m[1], audio, ssz, off, pre: 0, i0: null, i1: 0 };
+                  cf.tracks.push(ct);
+                } else if (ct && (m = /^PREGAP\s+(\S+)/i.exec(l))) ct.pre = msf(m[1]);
+                else if (ct && (m = /^INDEX\s+(\d+)\s+(\S+)/i.exec(l))) {
+                  const p = msf(m[2]);
+                  if (+m[1] === 0) ct.i0 = p;
+                  else if (+m[1] === 1) ct.i1 = p;
+                }
+              }
+              entries = entries.filter((e) => e.tracks.length);
+              if (!entries.length) throw new Error("CUEにトラックが見つかりません");
+              this.name = cue.name.replace(/\.[^.]+$/, "");
+            } else {
+              const f = others[0],
+                raw2352 = f.size % 2352 === 0 && f.size % 2048 !== 0;
+              entries = [{ file: f, tracks: [{ num: 1, audio: false, ssz: raw2352 ? 2352 : 2048, off: raw2352 ? 16 : 0, pre: 0, i0: null, i1: 0 }] }];
+              this.name = f.name.replace(/\.[^.]+$/, "");
+            }
+            this.layout(entries);
+            if (!this.ok) throw new Error("ディスクイメージとして読み込めませんでした");
+          },
+        };
+
+        // ===== CD-DA 再生 (7.16MHz のエミュ時間で進め、44.1kHz のリングバッファ経由で出力) =====
+        const cdda = {
+          st: 0, // 0=停止 1=一時停止 2=再生中
+          mode: 3, // 1=ループ 2/3=終端で停止
+          start: 0,
+          end: 0,
+          pos: 0,
+          sub: 0,
+          frac: 0,
+          ring: new Int16Array(32768),
+          rr: 0,
+          rw: 0,
+          cnt: 0,
+          ph: 0,
+          pL: 0,
+          pR: 0,
+          cL: 0,
+          cR: 0,
+          oL: 0,
+          oR: 0,
+          flush() {
+            this.rr = this.rw = this.cnt = 0;
+            this.ph = this.pL = this.pR = this.cL = this.cR = 0;
+          },
+          stop() {
+            this.st = 0;
+            this.flush();
+          },
+          advance(cyc) {
+            if (this.st !== 2) return;
+            this.frac += cyc / 162.34;
+            while (this.frac >= 1) {
+              const d = disc.raw(this.pos);
+              if (!d) {
+                this.frac = 0; // ファイル読み込み待ち
+                return;
+              }
+              const t = disc.trackAt(this.pos);
+              let l = 0,
+                r = 0;
+              if (t && t.audio && d !== ZERO_SEC) {
+                const o = this.sub * 4;
+                if (t.be) {
+                  l = ((d[o] << 8) | d[o + 1]) << 16 >> 16;
+                  r = ((d[o + 2] << 8) | d[o + 3]) << 16 >> 16;
+                } else {
+                  l = ((d[o + 1] << 8) | d[o]) << 16 >> 16;
+                  r = ((d[o + 3] << 8) | d[o + 2]) << 16 >> 16;
+                }
+              }
+              this.frac -= 1;
+              if (this.cnt < 16384) {
+                this.ring[this.rw * 2] = l;
+                this.ring[this.rw * 2 + 1] = r;
+                this.rw = (this.rw + 1) & 16383;
+                this.cnt++;
+              }
+              if (++this.sub >= 588) {
+                this.sub = 0;
+                this.pos++;
+                if (this.pos >= this.end || this.pos >= disc.leadout) {
+                  if (this.mode === 1) this.pos = this.start;
+                  else {
+                    this.st = 0;
+                    return;
+                  }
+                }
+              }
+            }
+          },
+          // 出力側 (AudioContext の sampleRate へ線形補間 + 速度の微調整)
+          pull(rate) {
+            const adj = this.cnt > 6000 ? 1.01 : this.cnt < 1500 ? 0.99 : 1;
+            this.ph += (44100 / rate) * adj;
+            while (this.ph >= 1) {
+              this.ph -= 1;
+              this.pL = this.cL;
+              this.pR = this.cR;
+              if (this.cnt > 0) {
+                const i = this.rr * 2;
+                this.cL = this.ring[i];
+                this.cR = this.ring[i + 1];
+                this.rr = (this.rr + 1) & 16383;
+                this.cnt--;
+              } else this.cL = this.cR = 0;
+            }
+            this.oL = (this.pL + (this.cL - this.pL) * this.ph) / 32768;
+            this.oR = (this.pR + (this.cR - this.pR) * this.ph) / 32768;
+          },
+        };
+
+        // CDコントローラ (SCSI バス + $1800-$180F)
+        const CD_PH = { FREE: 0, CMD: 1, DIN: 2, STAT: 3, MSG: 4, BUSY: 5 };
+        const CD_FIELDS = ["ph", "bsy", "req", "msg", "cdl", "io", "db", "ack", "p2", "p3", "tog", "st", "sk", "need", "bp", "bl", "small", "rlba", "rn", "rt", "reading", "head", "bramOn"];
+        const cd = {
+          ph: 0,
+          bsy: 0,
+          req: 0,
+          msg: 0,
+          cdl: 0,
+          io: 0,
+          db: 0,
+          ack: 0,
+          p2: 0, // $1802 割り込みマスク(bit2-6) / ACK(bit7)
+          p3: 0, // $1803 割り込みフラグ(bit2-6): 04=ADPCM半分 08=ADPCM終了 10=サブコード 20=転送完了 40=転送準備完了
+          tog: 0,
+          st: 0,
+          sk: 0,
+          cmd: [],
+          need: 0,
+          buf: new Uint8Array(2048),
+          bp: 0,
+          bl: 0,
+          small: false,
+          rlba: 0,
+          rn: 0,
+          rt: 0,
+          reading: false,
+          head: 0,
+          bram: new Uint8Array(0x800),
+          bramOn: false,
+          bramDirty: 0,
+          bt: 0,
+          aram: new Uint8Array(0x10000), // ADPCM RAM 64KB
+          aa: 0, // ADPCM アドレスラッチ ($1808/$1809)
+          wp: 0, // 書き込みポインタ
+          rp: 0, // 読み出しポインタ (最後にバッファへ取り込んだ位置)
+          roff: ((+store.get("pce_roff") || 0) | 0), // 読み出し開始位置の補正 (デバッグ用)
+          woff: ((+store.get("pce_woff") || 0) | 0), // 書き込み開始位置の補正 (デバッグ用)
+          rb: 0, // 読み出しバッファ ($180A はこれを返し、次を先読みする)
+          dma: 0, // CD→ADPCM DMA 有効
+          alog: [], // $1808-$180F への書き込みログ
+          initBram() {
+            const b = this.bram;
+            b.fill(0);
+            b.set([0x48, 0x55, 0x42, 0x4d, 0x00, 0x88, 0x10, 0x80]);
+            const s = store.get("pce_bram");
+            if (s) {
+              try {
+                const r = atob(s);
+                if (r.length === 0x800) for (let i = 0; i < 0x800; i++) b[i] = r.charCodeAt(i);
+              } catch (e) {}
+            }
+            this.bramOn = false;
+            this.bramDirty = 0;
+          },
+          saveBram() {
+            let s = "";
+            for (let i = 0; i < 0x800; i++) s += String.fromCharCode(this.bram[i]);
+            store.set("pce_bram", btoa(s));
+            this.bramDirty = 0;
+          },
+          reset() {
+            this.rst();
+            cdda.stop();
+            this.aram.fill(0);
+            this.aa = this.wp = this.rp = this.rb = this.dma = 0;
+            this.p2 = 0;
+            this.ack = 0;
+            this.head = 0;
+            this.bramOn = false;
+          },
+          rst() {
+            this.reading = false;
+            this.cmd = [];
+            this.bp = this.bl = 0;
+            this.p3 = 0;
+            this.tog = 0;
+            this.setPhase(CD_PH.FREE);
+          },
+          grab() {
+            const s = { cmd: this.cmd.slice(), buf: this.buf.slice(), da: { st: cdda.st, mode: cdda.mode, start: cdda.start, end: cdda.end, pos: cdda.pos, sub: cdda.sub }, bram: this.bram.slice(), aram: this.aram.slice(), aa: this.aa, wp: this.wp, rp: this.rp, rb: this.rb, dma: this.dma };
+            CD_FIELDS.forEach((k) => (s[k] = this[k]));
+            return s;
+          },
+          put(s) {
+            CD_FIELDS.forEach((k) => (this[k] = s[k]));
+            this.cmd = s.cmd.slice();
+            this.buf.set(s.buf);
+            this.bram.set(s.bram);
+            if (s.da) {
+              Object.assign(cdda, s.da);
+              cdda.frac = 0;
+              cdda.flush();
+            }
+            if (s.aram) {
+              this.aram.set(s.aram);
+              this.aa = s.aa;
+              this.wp = s.wp;
+              this.rp = s.rp;
+              this.rb = s.rb || 0;
+              this.dma = s.dma;
+            }
+          },
+          irq() {
+            return bus.cdm && (this.p2 & this.p3 & 0x7c) !== 0;
+          },
+          log: [],
+          trace(k, o, v) {
+            const L = this.log,
+              e = L[L.length - 1],
+              key = k + (o & 15).toString(16) + ":" + v.toString(16).padStart(2, "0");
+            if (e && e.k === key && e.ph === this.ph) {
+              e.n++;
+              return;
+            }
+            L.push({ k: key, n: 1, pc: cpu.pc, ph: this.ph });
+            if (L.length > 40) L.shift();
+          },
+          setPhase(p) {
+            this.ph = p;
+            let b = 0,
+              r = 0,
+              m = 0,
+              c = 0,
+              i = 0;
+            if (p !== 0) b = 1;
+            if (p === 1) {
+              r = 1;
+              c = 1;
+            } else if (p === 2) {
+              r = 1;
+              i = 1;
+            } else if (p === 3) {
+              r = 1;
+              c = 1;
+              i = 1;
+              this.db = this.st;
+            } else if (p === 4) {
+              r = 1;
+              m = 1;
+              c = 1;
+              i = 1;
+              this.db = 0;
+            }
+            this.bsy = b;
+            this.req = r;
+            this.msg = m;
+            this.cdl = c;
+            this.io = i;
+          },
+          clog: [],
+          sl: [],
+          note(r) {
+            const e = this.clog[this.clog.length - 1];
+            if (e && e.r === undefined) e.r = r;
+          },
+          sendStatus(s) {
+            this.note(s ? "NG st=" + s : "OK");
+            this.st = s;
+            this.setPhase(CD_PH.STAT);
+          },
+          err(key) {
+            this.note("ERR key=" + key);
+            this.sk = key;
+            this.reading = false;
+            this.sendStatus(2);
+          },
+          dataIn(d) {
+            this.buf.set(d);
+            this.bl = d.length;
+            this.bp = 0;
+            this.db = this.buf[0];
+            this.small = true;
+            this.setPhase(CD_PH.DIN);
+          },
+          // データ1バイト消費 (ACK ハンドシェイク)
+          din() {
+            const v = this.buf[this.bp++];
+            this.p3 &= ~0x40;
+            this.dnext();
+            return v;
+          },
+          // 1バイト消費後の次の状態 (次バイト提示 / セクタ待ち / ステータスへ)
+          dnext() {
+            if (this.bp >= this.bl) {
+              if (this.small) this.sendStatus(0);
+              else if (this.rn > 0) this.setPhase(CD_PH.BUSY);
+              else {
+                this.reading = false;
+                this.p3 |= 0x20;
+                this.sendStatus(0);
+              }
+            } else {
+              this.db = this.buf[this.bp];
+              this.req = 1;
+            }
+          },
+          read(o) {
+            if (!bus.cdm) return 0xff;
+            o &= 0x3ff;
+            if (o & 0x3f0) return 0xff; // $18C0- アーケードカードなど: 未装着
+            const v = this.read2(o);
+            this.trace("R", o, v);
+            return v;
+          },
+          read2(o) {
+            switch (o) {
+              case 0:
+                return (this.bsy << 7) | (this.req << 6) | (this.msg << 5) | (this.cdl << 4) | (this.io << 3);
+              case 1:
+                return this.db;
+              case 2:
+                return this.p2;
+              case 3: {
+                this.bramOn = false;
+                const v = (this.p3 & 0x7c) | this.tog;
+                this.tog ^= 2;
+                return v;
+              }
+              case 8:
+                if (this.ph === CD_PH.DIN && this.req) return this.din();
+                return this.db;
+              case 0xa: {
+                // ADPCM データ読み出し: バッファ値を返し、次のバイトを先読みする
+                const v = this.rb;
+                this.rp = (this.rp + 1) & 0xffff;
+                this.rb = this.aram[this.rp];
+                return v;
+              }
+              case 0xc: // ADPCM 状態 (停止中・ビジーなし)
+                return 0;
+              default:
+                return 0; // $1805/$1806 CD-DA, $180B/$180D-$180F: 今後のステップ
+            }
+          },
+          write(o, v) {
+            if (!bus.cdm) return;
+            o &= 0x3ff;
+            if (o & 0x3f0) return;
+            this.trace("W", o, v);
+            if (o >= 8 && o !== 0xa) {
+              this.alog.push("W" + o.toString(16) + "=" + v.toString(16).padStart(2, "0") + "@" + cpu.pc.toString(16).toUpperCase());
+              if (this.alog.length > 14) this.alog.shift();
+            }
+            switch (o) {
+              case 0: // SEL: セレクション開始
+                if (this.ph === CD_PH.FREE) {
+                  this.cmd = [];
+                  this.need = 0;
+                  this.setPhase(CD_PH.CMD);
+                }
+                break;
+              case 1:
+                this.db = v;
+                break;
+              case 2: {
+                this.p2 = v;
+                const a = (v >> 7) & 1;
+                if (a && !this.ack) {
+                  this.ack = 1;
+                  this.onAck();
+                } else if (!a && this.ack) {
+                  this.ack = 0;
+                  this.afterAck();
+                }
+                break;
+              }
+              case 4:
+                if (v & 2) this.rst();
+                break;
+              case 8:
+                this.aa = (this.aa & 0xff00) | v;
+                break;
+              case 9:
+                this.aa = (this.aa & 0xff) | (v << 8);
+                break;
+              case 0xa:
+                this.aram[this.wp] = v;
+                this.wp = (this.wp + 1) & 0xffff;
+                break;
+              case 0xb:
+                this.dma = v & 3 ? 1 : 0;
+                this.pump();
+                break;
+              case 0xd:
+                if (v & 0x80) this.wp = this.rp = this.aa = this.rb = 0;
+                if (v & 1) this.wp = (this.aa + this.woff) & 0xffff; // 書き込みアドレス設定 (woff: 補正)
+                if (v & 8) {
+                  // 読み出しアドレス設定 (roff: 補正)
+                  this.rp = (this.aa + this.roff) & 0xffff;
+                  this.rb = this.aram[this.rp];
+                }
+                break;
+              case 7:
+                if (v & 0x80) this.bramOn = true;
+                break;
+            }
+          },
+          onAck() {
+            if (!this.req) return;
+            switch (this.ph) {
+              case CD_PH.CMD:
+                this.cmd.push(this.db);
+                if (this.cmd.length === 1) this.need = [6, 10, 10, 6, 6, 12, 10, 10][this.db >> 5];
+                this.req = 0;
+                break;
+              case CD_PH.DIN: // ACK中は REQ を下げ、ACK解除で次のバイトを出す
+                this.bp++;
+                this.p3 &= ~0x40;
+                this.req = 0;
+                break;
+              case CD_PH.STAT:
+                this.p3 &= ~0x20;
+                this.req = 0;
+                break;
+              case CD_PH.MSG:
+                this.req = 0;
+                break;
+            }
+          },
+          afterAck() {
+            if (this.req) return;
+            switch (this.ph) {
+              case CD_PH.CMD:
+                if (this.cmd.length >= this.need) this.exec();
+                else this.req = 1;
+                break;
+              case CD_PH.DIN:
+                this.dnext();
+                break;
+              case CD_PH.STAT:
+                this.setPhase(CD_PH.MSG);
+                break;
+              case CD_PH.MSG:
+                this.setPhase(CD_PH.FREE);
+                break;
+            }
+          },
+          // ----- SCSI コマンド -----
+          pos(c) {
+            const m = c[9] & 0xc0;
+            if (m === 0) return (c[2] << 16) | (c[3] << 8) | c[4];
+            if (m === 0x40) return (unbcd(c[2]) * 60 + unbcd(c[3])) * 75 + unbcd(c[4]) - 150;
+            if (m === 0x80) {
+              let n = unbcd(c[2]);
+              if (!n) n = 1;
+              const t = disc.trackNum(n);
+              return t ? t.start : disc.leadout;
+            }
+            return -1;
+          },
+          exec() {
+            const c = this.cmd,
+              op = c[0];
+            this.clog.push({ c: c.map((x) => x.toString(16).padStart(2, "0")).join(" "), l: this.head });
+            if (this.clog.length > 12) this.clog.shift();
+            if (!disc.ok && op !== 0x03) return this.err(2); // NOT READY
+            switch (op) {
+              case 0x00: // TEST UNIT READY
+                return this.sendStatus(0);
+              case 0x03: // REQUEST SENSE
+                return this.dataIn(Uint8Array.from([0x70, 0, this.sk, 0, 0, 0, 0, 10, 0, 0]));
+              case 0x08: {
+                // READ(6)
+                const lba = ((c[1] & 31) << 16) | (c[2] << 8) | c[3],
+                  n = c[4] || 256;
+                if (lba >= disc.leadout) return this.err(5);
+                this.note("READ lba=" + lba + " n=" + n);
+                this.rlba = lba;
+                this.rn = n;
+                if (cdda.st) cdda.stop();
+                this.reading = true;
+                this.rt = 30000 + Math.min(Math.abs(lba - this.head) * 4, 600000); // シーク時間
+                return this.setPhase(CD_PH.BUSY);
+              }
+              case 0xd8: {
+                // SET AUDIO START POS (c[1] が非0ならそのまま再生開始)
+                const p = this.pos(c);
+                if (p < 0) return this.err(5);
+                cdda.flush();
+                cdda.start = cdda.pos = p;
+                cdda.sub = 0;
+                cdda.frac = 0;
+                cdda.end = disc.leadout;
+                cdda.mode = 3;
+                cdda.st = c[1] ? 2 : 1;
+                this.head = p;
+                return this.sendStatus(0);
+              }
+              case 0xd9: {
+                // SET AUDIO END POS / PLAY: c[1] 0=停止 1=ループ 2,3=終端で停止
+                if (c[1] === 0) {
+                  cdda.stop();
+                  return this.sendStatus(0);
+                }
+                const p = this.pos(c);
+                if (p < 0) return this.err(5);
+                cdda.end = p;
+                cdda.mode = c[1];
+                cdda.st = 2;
+                return this.sendStatus(0);
+              }
+              case 0xda: // PAUSE
+                if (cdda.st === 2) cdda.st = 1;
+                return this.sendStatus(0);
+              case 0xdd: {
+                // READ SUBQ
+                const d = new Uint8Array(10),
+                  hp = cdda.st ? cdda.pos : this.head,
+                  t = disc.trackAt(hp);
+                d[0] = cdda.st === 2 ? 0 : cdda.st === 1 ? 1 : 3;
+                d[1] = t && !t.audio ? 0x41 : 0x01;
+                d[2] = bcd(t ? t.num : 1);
+                d[3] = 1;
+                const rel = lbaMsf(Math.max(0, hp - (t ? t.start : 0)) - 150),
+                  abs = lbaMsf(hp);
+                for (let i = 0; i < 3; i++) {
+                  d[4 + i] = bcd(rel[i]);
+                  d[7 + i] = bcd(abs[i]);
+                }
+                return this.dataIn(d);
+              }
+              case 0xde: {
+                // GET DIR INFO (TOC)
+                const tr = disc.tracks;
+                if (c[1] === 0) return this.dataIn(Uint8Array.from([bcd(tr[0].num), bcd(tr[tr.length - 1].num)]));
+                if (c[1] === 1) return this.dataIn(Uint8Array.from(lbaMsf(disc.leadout).map(bcd)));
+                if (c[1] === 2) {
+                  const n = unbcd(c[2]),
+                    t = disc.trackNum(n);
+                  if (c[2] === 0xaa || !t) return this.dataIn(Uint8Array.from([...lbaMsf(disc.leadout).map(bcd), 0]));
+                  return this.dataIn(Uint8Array.from([...lbaMsf(t.start).map(bcd), t.audio ? 0 : 4]));
+                }
+                return this.err(5);
+              }
+              default:
+                return this.err(5); // ILLEGAL REQUEST
+            }
+          },
+          // CD→ADPCM DMA: DINフェーズのバイトをADPCM RAMへ自動転送
+          pump() {
+            while (this.dma && this.ph === CD_PH.DIN && this.req) {
+              this.aram[this.wp] = this.din();
+              this.wp = (this.wp + 1) & 0xffff;
+            }
+          },
+          tick(n) {
+            cdda.advance(n);
+            if (this.dma) this.pump();
+            if (this.bramDirty && (this.bt += n) > 7159090) {
+              this.bt = 0;
+              this.saveBram();
+            }
+            if (!this.reading) return;
+            this.rt -= n;
+            if (this.rt > 0 || this.ph !== CD_PH.BUSY) return;
+            const s = disc.sector(this.rlba);
+            if (!s) return; // ファイル読み込み待ち
+            this.buf.set(s);
+            {
+              const tk = disc.trackAt(this.rlba);
+              this.sl.push({ l: this.rlba, n: tk ? tk.num : "-", o: tk ? tk.off : "-", x: Array.from(s.subarray(0, 24), (b) => b.toString(16).padStart(2, "0")).join(" "), a: String.fromCharCode(...Array.from(s.subarray(0, 48), (b) => (b >= 32 && b < 127 ? b : 46))) });
+              if (this.sl.length > 4) this.sl.shift();
+            }
+            this.bl = 2048;
+            this.bp = 0;
+            this.small = false;
+            this.db = this.buf[0];
+            this.rlba++;
+            this.rn--;
+            this.head = this.rlba;
+            this.rt = CD_SECTOR;
+            this.p3 |= 0x40;
+            this.setPhase(CD_PH.DIN);
+            if (this.dma) this.pump();
+          },
+        };
+
         // ===== I/Oページ ($FF) =====
         const io = {
           write(o, v) {
@@ -1158,6 +2495,7 @@
             else if (r === 3) timer.write(o, v);
             else if (r === 4) pad.write(v);
             else if (r === 5) intc.write(o, v);
+            else if (r === 6) cd.write(o, v);
             else dbg.unh("W", 0xff, o, v);
           },
           read(o) {
@@ -1167,6 +2505,7 @@
             if (r === 3) return timer.read(o);
             if (r === 4) return pad.read();
             if (r === 5) return intc.read(o);
+            if (r === 6) return cd.read(o);
             dbg.unh("R", 0xff, o);
             return 0xff;
           },
@@ -1748,6 +3087,7 @@
         function grabState() {
           return {
             ram: bus.ram.slice(),
+            cdx: bus.cdm ? { cram: bus.cram.slice(), sram: bus.sram.slice(), cd: cd.grab() } : null,
             mpr: bus.mpr.slice(),
             sel: bus.sel,
             vdc: {
@@ -1814,6 +3154,11 @@
         function putState(st) {
           if (!st) return false;
           bus.ram.set(st.ram);
+          if (st.cdx && bus.cdm) {
+            bus.cram.set(st.cdx.cram);
+            bus.sram.set(st.cdx.sram);
+            cd.put(st.cdx.cd);
+          }
           bus.mpr.set(st.mpr);
           bus.sel = st.sel;
           vdc.regs.set(st.vdc.regs);
@@ -1895,6 +3240,7 @@
             vdc.scanline();
             if (dbg.on) dbg.sample();
             timer.tick(455);
+            if (bus.cdm) cd.tick(455);
           }
           const W = vdc.W;
           if (scr.width !== W) scr.width = W;
@@ -1950,6 +3296,11 @@
           psg.reset();
           fb.fill(0xff000000);
           sctx.putImageData(simg, 0, 0);
+          if (bus.cdm) {
+            bus.cram.fill(0);
+            bus.sram.fill(0);
+            cd.reset();
+          }
           cpu.reset();
           acc = 0;
         }
@@ -1998,6 +3349,13 @@
             toast("PCエンジンのROMとして読み込めませんでした");
             return;
           }
+          if (isSysCard(buf, f.name)) {
+            await idb.set("syscard", buf.slice(0));
+            toast("System Card を登録しました", 3000);
+            if (pendingDisc && disc.ok) startCD();
+            else toast("System Card を登録しました。次に .cue / .iso を開いてください", 4000);
+            return;
+          }
           psg.start();
           bus.load(buf);
           romName = f.name.replace(/\.[^.]+$/, "");
@@ -2009,6 +3367,120 @@
           lastT = performance.now();
           fpsT = lastT;
           fpsN = 0;
+        }
+
+        // ===== CD-ROM² 起動 =====
+        // System Card は IndexedDB に保存し、次回以降は自動で使う
+        const idb = {
+          open() {
+            return new Promise((res, rej) => {
+              try {
+                const r = indexedDB.open("pce-emu", 1);
+                r.onupgradeneeded = () => r.result.createObjectStore("kv");
+                r.onsuccess = () => res(r.result);
+                r.onerror = () => rej(r.error);
+              } catch (e) {
+                rej(e);
+              }
+            });
+          },
+          async get(k) {
+            try {
+              const d = await this.open();
+              return await new Promise((res) => {
+                const q = d.transaction("kv").objectStore("kv").get(k);
+                q.onsuccess = () => res(q.result || null);
+                q.onerror = () => res(null);
+              });
+            } catch (e) {
+              return null;
+            }
+          },
+          async set(k, v) {
+            try {
+              const d = await this.open();
+              await new Promise((res) => {
+                const t = d.transaction("kv", "readwrite");
+                t.objectStore("kv").put(v, k);
+                t.oncomplete = res;
+                t.onerror = res;
+              });
+            } catch (e) {}
+          },
+        };
+        let pendingDisc = false;
+        const extOf = (f) => ((/\.([^.]+)$/.exec(f.name) || [])[1] || "").toLowerCase();
+
+        function isSysCard(buf, name) {
+          const u = new Uint8Array(buf);
+          if (u.length < 0x20000 || u.length > 0x41000) return false;
+          if (/syscard|system.?card/i.test(name)) return true;
+          const k = "CD-ROM SYSTEM";
+          for (let i = 0; i + k.length <= u.length; i++) {
+            if (u[i] !== 0x43) continue;
+            let j = 1;
+            while (j < k.length && u[i + j] === k.charCodeAt(j)) j++;
+            if (j === k.length) return true;
+          }
+          return false;
+        }
+
+        async function startCD() {
+          const bios = await idb.get("syscard");
+          if (!bios) {
+            pendingDisc = true;
+            toast("先に System Card（syscard3.pce など）を開いてください", 5000);
+            return;
+          }
+          pendingDisc = false;
+          disc.probe();
+          psg.start();
+          bus.load(bios);
+          bus.cdm = true;
+          cd.initBram();
+          romName = disc.name;
+          boot();
+          running = true;
+          paused = false;
+          $("empty").style.display = "none";
+          document.title = romName + " - PC Engine エミュレータ";
+          lastT = performance.now();
+          fpsT = lastT;
+          fpsN = 0;
+        }
+
+        // 複数ファイル対応の入口 (.cue + .bin 群 / .iso / .pce / .zip)
+        async function openFiles(list) {
+          const fs = [...list];
+          if (!fs.length) return;
+          const chd = fs.find((f) => extOf(f) === "chd");
+          if (chd) {
+            if (rewinding) closeRewind(false);
+            try {
+              toast("CHDを読み込み中...", 1500);
+              await disc.loadChd(chd);
+            } catch (err) {
+              toast(String(err.message || err), 5000);
+              return;
+            }
+            await startCD();
+            return;
+          }
+          const cue = fs.find((f) => extOf(f) === "cue"),
+            one = fs.length === 1 ? fs[0] : null,
+            isImg = (f) => extOf(f) === "iso" || extOf(f) === "img" || (extOf(f) === "bin" && f.size > 0x300000);
+          if (cue || (one && isImg(one))) {
+            if (rewinding) closeRewind(false);
+            try {
+              await disc.load(fs);
+            } catch (err) {
+              toast(String(err.message || err), 4500);
+              return;
+            }
+            await startCD();
+            return;
+          }
+          openRom(fs.find((f) => /^(pce|sgx|zip|bin)$/.test(extOf(f))) || fs[0]);
         }
 
         // クイックセーブ / ロード (localStorage)
@@ -2235,9 +3707,9 @@
         // ===== UIイベント & ショートカット =====
         $("pick2").onclick = () => $("file").click();
         $("file").onchange = (e) => {
-          const f = e.target.files[0];
+          const fs = [...e.target.files];
           e.target.value = "";
-          if (f) openRom(f);
+          openFiles(fs);
         };
 
         function resetGame() {
@@ -2269,8 +3741,7 @@
           });
         });
         window.addEventListener("drop", (e) => {
-          const f = e.dataTransfer && e.dataTransfer.files[0];
-          if (f) openRom(f);
+          if (e.dataTransfer && e.dataTransfer.files.length) openFiles([...e.dataTransfer.files]);
         });
 
         window.addEventListener("keydown", (e) => {
@@ -2435,6 +3906,8 @@
             } else if (this.un.size < 300) this.un.set(key, { n: 1, v });
           },
           memAddr: 0x2000,
+          sprAddr: 0,
+          sprPal: 0,
           el: $("dbg"),
           hex(v, n) {
             return (v >>> 0).toString(16).toUpperCase().padStart(n, "0");
@@ -2462,7 +3935,12 @@
               "<h4>メモリ (論理アドレス)</h4>" +
               '<div><input type="text" id="dbgMa" value="2000" maxlength="4"> <button data-a="memgo">表示</button></div><pre id="dbgMem"></pre>' +
               "<h4>パレット</h4>" +
-              '<canvas id="dbgPal" width="256" height="128" style="width:100%;image-rendering:pixelated"></canvas>';
+              '<canvas id="dbgPal" width="256" height="128" style="width:100%;image-rendering:pixelated"></canvas>' +
+              "<h4>スプライトVRAM (開始の語アドレス / パレット0-F)  1マス=16x16(64語), 16x8マス</h4>" +
+              '<div><input type="text" id="dbgSa" value="0000" maxlength="4"> <input type="text" id="dbgSp" value="0" maxlength="1"> <button data-a="sprgo">表示</button> <button data-a="sprnext">次の128マス</button></div>' +
+              '<canvas id="dbgSv" width="256" height="128" style="width:100%;image-rendering:pixelated"></canvas>' +
+              "<h4>ADPCM位置補正 (-2〜2)。変更後に R でリセットして再起動</h4>" +
+              '<div>読み出し <input type="text" id="dbgRo" value="' + cd.roff + '" maxlength="2"> 書き込み <input type="text" id="dbgWo" value="' + cd.woff + '" maxlength="2"></div>';
             const mu = this.el.querySelector("#dbgMute");
             for (let k = 0; k < 6; k++) {
               const l = document.createElement("label");
@@ -2488,6 +3966,16 @@
               } else if (a === "bpclr") {
                 this.bp.clear();
                 this.update();
+              } else if (a === "sprgo" || a === "sprnext") {
+                if (a === "sprnext") this.sprAddr = (this.sprAddr + 128 * 64) & 0x7fff;
+                else {
+                  const v = parseInt(this.el.querySelector("#dbgSa").value, 16),
+                    q = parseInt(this.el.querySelector("#dbgSp").value, 16);
+                  if (!isNaN(v)) this.sprAddr = v & 0x7fff;
+                  this.sprPal = isNaN(q) ? 0 : q & 15;
+                }
+                this.el.querySelector("#dbgSa").value = this.hex(this.sprAddr, 4);
+                this.update();
               } else if (a === "memgo") {
                 const v = parseInt(this.el.querySelector("#dbgMa").value, 16);
                 if (!isNaN(v)) this.memAddr = v & 0xfff0;
@@ -2496,7 +3984,17 @@
             });
             this.el.addEventListener("change", (e) => {
               const t = e.target;
-              if (t.id === "dbgBg") this.bg = t.checked ? 1 : 0;
+              if (t.id === "dbgRo" || t.id === "dbgWo") {
+                const v = Math.max(-2, Math.min(2, parseInt(t.value) || 0));
+                t.value = v;
+                if (t.id === "dbgRo") {
+                  cd.roff = v;
+                  store.set("pce_roff", String(v));
+                } else {
+                  cd.woff = v;
+                  store.set("pce_woff", String(v));
+                }
+              } else if (t.id === "dbgBg") this.bg = t.checked ? 1 : 0;
               else if (t.id === "dbgSpr") this.spr = t.checked ? 1 : 0;
               else if (t.dataset.m !== undefined) {
                 const k = +t.dataset.m;
@@ -2560,8 +4058,24 @@
             for (let i = 0; i < 512; i++) if (vce.pal[i]) np++;
             for (let i = 0; i < 256; i++) if (vdc.satb[i]) ns++;
             for (let i = 0; i < 0x2000; i++) if (bus.ram[i]) nb++;
+            t += "\nSATB先頭 (Y X パターン番号 属性 → 幅x高さ)\n";
+            for (let i = 0; i < 10; i++) {
+              const q = vdc.satb.subarray(i * 4, i * 4 + 4),
+                at = q[3];
+              t += " #" + i + " " + h(q[0] & 0x3ff, 3) + " " + h(q[1] & 0x3ff, 3) + " pat:" + h((q[2] >> 1) & 0x3ff, 3) + " at:" + h(at, 4) + " " + (at & 0x100 ? 32 : 16) + "x" + [16, 32, 64, 64][(at >> 12) & 3] + (at & 0x800 ? " Xf" : "") + (at & 0x8000 ? " Yf" : "") + (at & 0x80 ? " 前" : "") + "\n";
+            }
             t += "\nROM:" + (bus.rom.length >> 10) + "KB(" + (bus.rom.length >> 13) + "バンク) 先頭:" + h(bus.rom[0], 2) + " " + h(bus.rom[1], 2) + " 末尾:" + h(bus.rom[bus.rom.length - 2], 2) + " " + h(bus.rom[bus.rom.length - 1], 2) + "\n";
             t += "非ゼロ: VRAM " + nv + "/32768  パレット " + np + "/512  SATB " + ns + "/256  RAM " + nb + "/8192\n";
+            if (bus.cdm) {
+              t += "\nCD ph:" + cd.ph + " BSY" + cd.bsy + " REQ" + cd.req + " MSG" + cd.msg + " C/D" + cd.cdl + " I/O" + cd.io + " ACK" + cd.ack + " db:" + h(cd.db, 2) + " p2:" + h(cd.p2, 2) + " p3:" + h(cd.p3, 2) + " cmd:" + cd.cmd.map((x) => h(x, 2)).join(" ") + " disc:" + (disc.ok ? "OK" : "なし") + "\n";
+              t += "CDDA st:" + cdda.st + " mode:" + cdda.mode + " pos:" + cdda.pos + " end:" + cdda.end + " ring:" + cdda.cnt + "\n";
+              t += "ADPCM dma:" + cd.dma + " wp:" + h(cd.wp, 4) + " rp:" + h(cd.rp, 4) + " aa:" + h(cd.aa, 4) + " bp:" + cd.bp + " rn:" + cd.rn + "  書込: " + cd.alog.join(" ") + "\n";
+              t += "トラック: " + disc.tracks.map((k) => "T" + k.num + (k.audio ? "(A)" : "(D)") + " 開始" + k.start + " 終了" + k.end + " off" + k.off).join(" | ") + " 総" + disc.leadout + "\n";
+              t += "プローブ: " + disc.probeInfo + "\n";
+              t += "最近読んだセクタの先頭:\n" + cd.sl.map((e) => " LBA" + e.l + " T" + e.n + " off" + e.o + ": " + e.x + "\n   '" + e.a + "'").join("\n") + "\n";
+              t += "SCSIコマンド履歴 (最新12件)\n" + cd.clog.map((e) => " " + e.c + " → " + (e.r === undefined ? "実行中" : e.r)).join("\n") + "\n";
+              t += "CDアクセス履歴 (R/W レジスタ:値 ×回数 @PC フェーズ)\n" + cd.log.slice(-16).map((e) => " " + e.k + " ×" + e.n + " @" + h(e.pc, 4) + " ph" + e.ph).join("\n") + "\n";
+            }
             t += "\n割り込み受付 IRQ2:" + (this.ic[0xfff6] || 0) + " IRQ1(VDC):" + (this.ic[0xfff8] || 0) + " TIMER:" + (this.ic[0xfffa] || 0) + "\n";
             t += "実行アドレス上位 (ライン毎サンプル)\n";
             [...this.hot].sort((a, b) => b[1] - a[1]).slice(0, 6).forEach(([pc, n]) => {
@@ -2589,6 +4103,27 @@
               g.fillStyle = "rgb(" + (((c >> 3) & 7) * 255) / 7 + "," + (((c >> 6) & 7) * 255) / 7 + "," + ((c & 7) * 255) / 7 + ")";
               g.fillRect((i & 31) * 8, (i >> 5) * 8, 8, 8);
             }
+            const sv = $d("#dbgSv"),
+              sg = sv.getContext("2d"),
+              im = sg.createImageData(256, 128),
+              px = new Uint32Array(im.data.buffer);
+            for (let k = 0; k < 128; k++) {
+              const base = (this.sprAddr + k * 64) & 0x7fff,
+                cx = (k & 15) * 16,
+                cy = (k >> 4) * 16;
+              for (let row = 0; row < 16; row++) {
+                const w0 = vdc.vram[(base + row) & 0x7fff],
+                  w1 = vdc.vram[(base + 16 + row) & 0x7fff],
+                  w2 = vdc.vram[(base + 32 + row) & 0x7fff],
+                  w3 = vdc.vram[(base + 48 + row) & 0x7fff];
+                for (let x = 0; x < 16; x++) {
+                  const b = 15 - x,
+                    pv = ((w0 >> b) & 1) | (((w1 >> b) & 1) << 1) | (((w2 >> b) & 1) << 2) | (((w3 >> b) & 1) << 3);
+                  px[(cy + row) * 256 + cx + x] = pv ? lut[vce.pal[0x100 + this.sprPal * 16 + pv]] : (((k + (k >> 4)) & 1) ? 0xff2a2a2a : 0xff1c1c1c);
+                }
+              }
+            }
+            sg.putImageData(im, 0, 0);
           },
         };
         dbg.init();
